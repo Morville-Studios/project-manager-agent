@@ -196,3 +196,32 @@ Under repository Settings > Advanced Security, use the free public-repository ca
 Evidence: screenshots showed private reporting, dependency graph, Dependabot alerts/security updates/grouping enabled; initial secret protection and push protection enabled; CodeQL default setup options and no supported languages. Owner confirmed disabling the enabled low-impact dismissal preset, enabling CodeQL, malware alerts and both direct-dismissal prevention controls. The malware dismissal preset was already disabled. Retained settings are intended configuration, not independently reverified. No paid activation reported; billing/plan status not independently verified.
 
 Verification pending: first successful CodeQL scan, dependency and malware alert behavior, secret push protection and dismissal authorization, required check provenance and merge blocking. Configuration alone is not enforcement. Do not introduce real secrets or malware to test. Track issue #12 and #10. Native automated update PRs must comply with GOV-005 before merge; design issue association without trusting bot-authored text as authorization.
+
+## 8. Register machine identities
+
+Per GOV-007 and issue #6, register five organization-owned GitHub Apps at https://github.com/organizations/Morville-Studios/settings/apps using New GitHub App. Separate QA and security identities; the integrator is deterministic code, not an LLM role.
+
+For each app use the name below, a description of its responsibility, homepage https://morvillestudios.com/, blank redirect and setup URLs, wildcard matching off, expiring user authorization tokens on, OAuth during installation off, device flow off, redirect on update off, webhook Active off, and installation availability Only on this account. Leave webhook URL and secret blank. Webhooks are deferred until a verified receiver exists. No organization, account or enterprise permissions. Do not grant unrelated repository access. Create GitHub App and verify owner and App ID on the registration confirmation page.
+
+| Repository permission | Planner | Developer | QA | Security | Integrator |
+| --- | --- | --- | --- | --- | --- |
+| Metadata | Read | Read | Read | Read | Read |
+| Contents | Read | Write | Read | Read | Write |
+| Issues | Write | Read | Read | Read | Read |
+| Pull requests | Read | Write | Write | Write | Read |
+| Checks | None | Read | Write | Write | Read |
+| Actions | None | Read | Read | Read | Read |
+| Code scanning alerts | None | None | None | Read | None |
+| Dependabot alerts | None | None | None | Read | None |
+
+Write means Read and write. All unlisted permissions are No access, including Workflows, Administration, Secrets, Variables, Commit statuses and secret scanning alerts. Planner handles issues and requirements; developer submits implementation; QA publishes functional evidence; security publishes separate security evidence and reads native vulnerability findings; integrator reads checks and performs authorized merges. Secret scanning alert material must not be exposed to models. Contents Write includes broader operations than intended; PR Write and Checks Write also need operation-level restrictions. Keep credentials outside model and untrusted execution contexts. Bind required checks to expected app identities and current revisions; test cross-role impersonation and unauthorized operations. Native permissions alone do not enforce the role matrix.
+
+| App name | Registered App ID |
+| --- | --- |
+| morville-agent-planner | 6262730 |
+| morville-agent-developer | 6264319 |
+| morville-agent-qa | 6264356 |
+| morville-agent-security | 6264385 |
+| morville-agent-integrator | 6264417 |
+
+Registration screenshots confirm all five apps and organization ownership. Planner form permissions were reviewed and owner confirmed other permission categories had no access. Other app registration screenshots do not establish saved permissions; verify each before installation. IDs are instance-specific identifiers, not credentials. Do not copy them when registering replacement apps. No private keys or client secrets should be generated until secure storage is established. Installation must initially select only project-manager-agent. Registration is not installation or activation. Credential handling, installation IDs, token scope, API operation compatibility, free-plan availability and negative enforcement tests remain pending. No autonomous execution or merging authorized.
