@@ -1,0 +1,15 @@
+{
+  "name": "project-manager-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18.0" },
+  "scripts": {
+    "setup": "node scripts/setup.ts",
+    "setup:check": "node scripts/setup.ts --check",
+    "setup:diagnose": "node scripts/setup.ts --diagnose",
+    "setup:pilot": "node scripts/setup.ts --pilot",
+    "setup:publish": "node scripts/setup.ts --publish",
+    "test": "node --test test/*.test.ts"
+  }
+}
