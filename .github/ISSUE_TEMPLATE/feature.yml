@@ -1,0 +1,19 @@
+name: Feature
+description: Propose a feature
+body:
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective and rationale
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Scope, dependencies and security constraints
