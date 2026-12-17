@@ -84,7 +84,7 @@ Maintain this guide through pull requests whenever repository settings or securi
 
 ## 5. Configure GitHub Projects
 
-From the repository Projects tab, create and link a Board project named Project Manager Agent under the repository owner's account. The board was observed to be private; changing its visibility requires owner approval. The repository remains public.
+From the repository Projects tab, create and link a Board project named Project Manager Agent under the repository owner's account. The board was initially observed to be private; current visibility and ownership after transfer require verification. The repository remains public.
 
 In project Settings, configure the Status single-select field in this order:
 
@@ -118,7 +118,7 @@ Open the board's Workflows tab. Select each workflow, use Edit to configure its 
 | --- | --- | --- |
 | Sync with issue status | Off | Preserve custom lifecycle |
 | Auto-add sub-issues to project | On | Include sub-issues of project items |
-| Auto-add to project | On | Repository adonisv79/project-manager-agent; filter `is:issue is:open` |
+| Auto-add to project | On | Repository Morville-Studios/project-manager-agent (revalidate after transfer); filter `is:issue is:open` |
 | Item added to project | On | Set Status to Backlog |
 | Item reopened | On | Set Status to Requirements Review |
 | Auto-archive items | Off | Preserve history |
@@ -140,3 +140,30 @@ These are native GitHub Projects workflows, not GitHub Actions or AI inference j
 - The current ChatGPT GitHub connector supports issues and PRs but does not expose Projects board administration. The owner configures the board; future integration may use narrowly scoped GitHub API access. Do not grant broader credentials as a workaround without approval.
 - Record verification results separately; screenshots establish visible configuration, not runtime enforcement.
 - Reference: [GitHub Projects automation](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project).
+
+
+## 6. Organization setup and team creation
+
+Use GitHub Free organization governance for this public proof of concept (GOV-001 through GOV-004; see security/threat-model.md). The repository was transferred from adonisv79/project-manager-agent to Morville-Studios/project-manager-agent using repository Settings > General > Danger Zone > Transfer ownership. Verify destination authority and plan before transferring; retain repository name. After transfer verify repository ID, issues, PRs, ruleset and project board, and reinstall the ChatGPT connector under the organization using Only select repositories. Repository ID 1499961954, active ruleset, existing issues and PRs, and connector write access were verified after this transfer. Organization owner membership, free plan, exact app scope and project board remain to be verified.
+
+### Base permissions
+
+Open organization Settings > Member privileges > Base permissions. Retain Read for this organization, as confirmed by the owner. Rationale: one human owner with owner-controlled AI agents needs cross-project context without default write privileges. This setting applies to organization members, not GitHub App installations. Explicitly assess private/sensitive repository access; restrict app installations and execution context to authorized repositories. No organization setting was changed for this step.
+
+### Create teams
+
+Open organization Teams > New team (https://github.com/orgs/Morville-Studios/teams). Create the following flat teams, using the exact names below. Choose Visible and no parent team for new teams; leave membership empty where possible, or retain the creating owner if GitHub adds them. Do not grant repository permissions during creation until the permission design is reviewed.
+
+| Team slug | Suggested description | Proposed repository role |
+| --- | --- | --- |
+| architects | High-level technical architecture, requirements and security design | Triage |
+| developers | Implement approved work and submit changes | Write |
+| maintainers | Coordinate code and repository maintenance | Maintain |
+| qa-reviewers | Functional correctness, code quality and best practices | Read |
+| security-reviewers | Security review, prompt injection and threat detection | Read |
+
+For each team, enter its name and description, select visibility and parent settings, then create it. Repeat for all five. Review team membership and repository access separately. Owner screenshot confirms all five named teams exist, each displaying one member, zero roles and zero teams; the organization displays one person. The screenshot does not establish member identity, team visibility, exact repository grants or effective permissions. Verify these before activation.
+
+Native roles above are proposals, not assigned permissions or sufficient enforcement. QA and security require issue/PR reporting; use narrowly scoped reporting identities or brokered operations as needed. CODEOWNERS teams need explicit write access to qualify as code owners; do not elevate reviewers merely to satisfy CODEOWNERS without reviewing alternatives. GitHub Apps are separate from human teams. Never share owner credentials with agents. Do not grant agent organization administration, arbitrary collaborator management or merge bypass. Keep owner-only security exceptions and restricted clean-PR merging as separate enforcement paths.
+
+Track remaining permission mapping and verification in issue #6. Do not enable autonomous execution or merging based solely on team creation.
