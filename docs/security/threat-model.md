@@ -41,3 +41,24 @@ Owner authentication design (including device registration, passkeys, recovery, 
 ## Architecture traceability
 
 Every security-sensitive architecture decision should identify the threat IDs it addresses, explain why the chosen control is appropriate, identify alternatives and residual risk, and specify acceptance tests. Changes to controls require reviewed documentation PRs. Keep this register current as new threats emerge; do not silently remove threats when implementation changes.
+
+
+## Incident containment and protected owner authority
+
+Owner requirements: security-risk PRs must not be automatically merged; flag, log and notify the owner. Only the independently authenticated repository owner may authorize an exception and perform a flagged merge. Keep the finding and exception rationale in the audit record. The exact owner-only exception mechanism must be designed and tested; ordinary GitHub admin access or a chat instruction is not sufficient proof of independent approval.
+
+| ID | Threat and rationale | Required control and verification |
+| --- | --- | --- |
+| T10 | Repeated malicious contributor behavior, including attempts to erase evidence, delete others' code maliciously or disable security controls, can undermine repository integrity. | Flag and preserve evidence, block affected changes, escalate repeated suspicious behavior for containment. Provide a narrowly scoped deterministic suspension mechanism, not arbitrary agent-controlled user administration. Test false positives, identity validation, repeated-event deduplication and restoration by owner. |
+| T11 | A compromised security agent or containment mechanism could lock out legitimate contributors or the repository owner. | Agents must not add, edit or delete users, change roles, grant access or directly administer collaborator permissions. Protect the official repository owner (GitHub login adonisv79; verify immutable account ID against trusted configuration). Never suspend or revoke that identity through automation. Test owner immunity, including spoofed names and changed email addresses. |
+| T12 | Attackers erase or alter security findings or manipulate a flagged PR after review. | Maintain durable audit evidence outside contributor-writable branches; bind findings and decisions to exact PR revision. New commits invalidate previous clearance. Test audit tampering and stale approvals. |
+
+### Enforcement boundaries
+
+- Review agents can submit structured findings; a trusted policy service determines blocking status and records evidence. Findings cannot grant permissions or execute arbitrary administration.
+- Security-related checks fail closed on findings, missing results or errors. The exact severity taxonomy and override mechanism remain open.
+- Contributor suspension is a desired containment capability, but the policy threshold, approval requirement, GitHub permission model and recovery process must be agreed before enabling it. Public users may still fork or propose PRs after collaborator access is removed; containment must also gate processing and merging. Legitimate deletions or refactoring alone do not establish malicious intent.
+- No agent may directly add, edit or delete users or grant/revoke repository access. If automated suspension is approved, implement a dedicated deterministic security function with narrowly constrained inputs, protected owner exclusion and independently audited actions. No generic user-management tool is exposed to agents.
+- If the protected owner is suspected compromised, halt autonomous execution and merging, preserve evidence and alert through an independently configured channel. Do not revoke owner access. Account recovery and protection against owner-level compromise require separate planning; repository automation cannot guarantee protection against an administrator who can alter its controls.
+- Use the verified immutable GitHub account ID for owner protection, not an email address or a display name. Do not publish private authentication identifiers or credentials unnecessarily.
+- No automated suspension or flagged-PR override is authorized until policy and enforcement are approved and tested.
