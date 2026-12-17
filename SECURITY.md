@@ -1,0 +1,3 @@
+# Security policy
+
+This project is in bootstrap; do not assume controls are implemented. See docs/security/threat-model.md. Do not publish secrets, exploit details or private data in public issues or PRs. Use GitHub private vulnerability reporting if enabled; otherwise contact the repository owner privately through an established trusted channel before sharing sensitive details. No private reporting channel is claimed configured by this document. Report affected revision, impact and safe reproduction evidence. Do not test destructively or access data without authorization. Security findings block automated merging; only independently authenticated owner exceptions are permitted under the approved policy. Preserve audit evidence and redact public reports.
