@@ -1,0 +1,3 @@
+# Bootstrap ownership; no required code-owner review until independent identities are ready.
+# Do not grant teams write access merely to satisfy CODEOWNERS.
+* @adonisv79
