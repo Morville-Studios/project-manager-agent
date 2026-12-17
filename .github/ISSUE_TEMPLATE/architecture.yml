@@ -1,0 +1,21 @@
+name: Architecture
+description: Propose an architecture decision
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and rationale
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Proposed solution and alternatives
+    validations:
+      required: true
+  - type: textarea
+    id: threats
+    attributes:
+      label: Threat IDs, tradeoffs and verification criteria
+    validations:
+      required: true
