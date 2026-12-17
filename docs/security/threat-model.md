@@ -62,3 +62,18 @@ Owner requirements: security-risk PRs must not be automatically merged; flag, lo
 - If the protected owner is suspected compromised, halt autonomous execution and merging, preserve evidence and alert through an independently configured channel. Do not revoke owner access. Account recovery and protection against owner-level compromise require separate planning; repository automation cannot guarantee protection against an administrator who can alter its controls.
 - Use the verified immutable GitHub account ID for owner protection, not an email address or a display name. Do not publish private authentication identifiers or credentials unnecessarily.
 - No automated suspension or flagged-PR override is authorized until policy and enforcement are approved and tested.
+
+
+## Decision SEC-001 — Evidence-based contributor containment
+
+Status: owner-approved policy; implementation and activation pending. Related threats: T03, T04, T08, T10, T11, T12.
+
+The owner approved a hybrid containment policy: automatically suspend non-owner contributor access when predefined, objectively verified security violation thresholds are met; notify the owner and preserve evidence. For ambiguous behavior or AI-generated suspicions without independently verified evidence, immediately block affected PRs and request authenticated owner approval before suspension.
+
+Rationale: rapid containment limits ongoing harm while avoiding account lockouts based solely on model judgments or legitimate code changes. Repeated model suspicions alone do not become objective evidence.
+
+Enforce through a dedicated deterministic security function, never general-purpose agent user administration. The verified immutable owner identity is always exempt from suspension. If owner compromise is suspected, halt autonomous operations and alert without revoking owner access. Only the independently authenticated owner may authorize flagged PR exceptions or restore suspended access. Preserve all findings and decisions.
+
+Before activation, agree exact objective evidence criteria, thresholds, deduplication, scope, permission model, notification and recovery mechanisms. Fail closed on uncertain identity or evidence. Test owner exemption, false positives, repeated events, unauthorized requests, audit integrity and restoration. No suspension capability is authorized for live use until implementation is reviewed and tested.
+
+All material architecture and security decisions must be recorded in version-controlled documentation via PR, with decision status, rationale, threat references, alternatives or tradeoffs, and verification criteria. Distinguish owner-approved policy from proposed design and implemented controls.
