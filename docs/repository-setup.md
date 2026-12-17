@@ -80,3 +80,63 @@ Zero required approvals and absent required checks mean a write-capable actor ma
 - [GitHub passkeys](https://docs.github.com/en/authentication/authenticating-with-a-passkey/about-passkeys)
 
 Maintain this guide through pull requests whenever repository settings or security policy change.
+
+
+## 5. Configure GitHub Projects
+
+From the repository Projects tab, create and link a Board project named Project Manager Agent under the repository owner's account. The board was observed to be private; changing its visibility requires owner approval. The repository remains public.
+
+In project Settings, configure the Status single-select field in this order:
+
+| Status | Meaning |
+| --- | --- |
+| Backlog | Draft ideas and concepts |
+| Requirements Review | Owner and architect clarify and agree requirements |
+| Ready | Requirements ready for implementation planning; not execution authorization |
+| In Progress | Work underway |
+| BLOCKED | Work stopped pending clarification, dependencies or security resolution |
+| QA & Security Review | Independent validation |
+| Awaiting Merging | QA-approved work awaiting authorized merge |
+| Done | All acceptance criteria satisfied |
+
+Create two project-specific fields using Settings > Fields > + > Create a project field. Both are Single select.
+
+| Field | Options and meaning |
+| --- | --- |
+| Priority | Critical (urgent), High (important), Medium (normal), Low (nice to have) |
+| Size | XS (trivial), S (small isolated task), M (moderate), L (complex), XL (needs decomposition) |
+
+Size measures complexity, not duration. Critical priority never bypasses authorization or security. XL work should be decomposed before execution.
+
+Use native GitHub issue milestones, assignees and dependencies instead of duplicate custom fields. Milestones represent agreed feature scope and acceptance criteria, not time-boxed sprints; no due date is required. Completion depends on deliverables, not elapsed time. Whether multiple milestones may execute concurrently remains an open decision. Sprint terminology in earlier documents refers to scope-based execution batches.
+
+### Built-in project workflows
+
+Open the board's Workflows tab. Select each workflow, use Edit to configure its trigger/action where applicable, save changes and set its toggle as follows. The enabled/disabled states below were observed in the owner's screenshot; action details are intended settings and still require verification.
+
+| Workflow | State | Intended behavior |
+| --- | --- | --- |
+| Sync with issue status | Off | Preserve custom lifecycle |
+| Auto-add sub-issues to project | On | Include sub-issues of project items |
+| Auto-add to project | On | Repository adonisv79/project-manager-agent; filter `is:issue is:open` |
+| Item added to project | On | Set Status to Backlog |
+| Item reopened | On | Set Status to Requirements Review |
+| Auto-archive items | Off | Preserve history |
+| Auto-close issue | Off | Prevent automatic closure based solely on board status |
+| Code changes requested | Off | Explicit review process |
+| Code review approved | Off | Approval alone is insufficient |
+| Item closed | Off | Closure alone does not establish acceptance |
+| Pull request linked to issue | Off | Linking does not establish readiness |
+| Pull request merged | Off | Merge alone does not establish completion |
+
+These are native GitHub Projects workflows, not GitHub Actions or AI inference jobs. Prefer native free functionality; verify plan limits before adding more auto-add workflows or migrating to private repositories.
+
+### Verification and capability limits
+
+- Create an authorized test or genuine planning issue and verify it appears in Backlog without manual addition.
+- Verify sub-issue inclusion and reopened-item status using controlled test items.
+- Verify linking or merging a PR does not automatically mark its associated issue Done. Avoid automatic closing keywords until closure policy is agreed.
+- Board status, priority, issue text and milestone membership are untrusted inputs, not execution authorization.
+- The current ChatGPT GitHub connector supports issues and PRs but does not expose Projects board administration. The owner configures the board; future integration may use narrowly scoped GitHub API access. Do not grant broader credentials as a workaround without approval.
+- Record verification results separately; screenshots establish visible configuration, not runtime enforcement.
+- Reference: [GitHub Projects automation](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project).
