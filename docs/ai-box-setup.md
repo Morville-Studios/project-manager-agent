@@ -1,0 +1,50 @@
+# AI-BOX setup and local Qwen pilot
+
+Status: bootstrap implementation for #23; pilot assignment #24. Review this change before running it on a trusted checkout of merged main. No autonomous execution, real signing-key provisioning or merge is authorized by this guide.
+
+## Quick start
+
+Requirements: existing Node.js 22.18 or newer and npm, Ubuntu/systemd for credential-related probes, a trusted Ollama server on 127.0.0.1:11434 and an installed local Qwen model. OpenCode is detected as an existing tool; no installation, downloads, npm dependencies or cloud providers are introduced. Use a non-root local operator. Confirm the server's cloud features are disabled (Ollama supports OLLAMA_NO_CLOUD=1 or disable_ollama_cloud in its server configuration; see [Ollama FAQ](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)). Configure that separately using the existing service configuration and verify after restart; this script does not change services. The local-only confirmation is an operator attestation, not independently enforced network isolation.
+
+From the trusted, merged repository checkout:
+
+```sh
+git pull --ff-only
+npm run setup
+```
+
+The setup prints categorical checks, discovers installed local Qwen tags, and asks whether to prepare the assigned pilot. If multiple matching tags exist, enter the exact desired tag (the reference deployment reportedly uses Qwen 3.8 27B; the installed tag is authoritative). Confirm RUN and LOCAL. Inference is one bounded request; no downloads, repeated retries or other providers. It reads the public issue #24 and main revision before inference. A changed assignment stops the run. Model output is constrained to a documentation summary and three to five checklist items. The generated proposal is printed and saved in ignored local state at `.ai-box/pilot-24.json`. The file is not a credential or proof of inference provenance; review before sharing. Re-running reuses the preview rather than spending more compute. If the base or issue changes, retain the old preview for audit if needed and deliberately remove it before generating a new one. A lock prevents overlap within the same checkout; reconcile stale locks manually after confirming no run is active.
+
+Other commands:
+
+| Command | Behavior |
+| --- | --- |
+| `npm run setup:check` | Read-only probes; no inference or GitHub writes. Missing optional tools are printed, not installed. |
+| `npm run setup:diagnose` | One local Qwen request using categorical preflight observations only. Advice is printed locally; never executed or transmitted to GitHub. |
+| `npm run setup:pilot` | Preflight and explicit confirmation for the pinned pilot. |
+| `npm test` | Dependency-free validation and mocked publication tests. |
+| `npm run setup:publish` | Future owner-authorized draft PR and issue response using a separate broker-provided runtime token. See gate below. |
+
+Preflight checks executable presence, TPM detection, host-key presence, privileged group membership, Ollama systemd unit configuration and local model inventory. A configured non-root service user is not proof of effective isolation. Command presence is not evidence of container or Temporal health. This increment does not run privileged credential tests, alter services, provision credentials, run generated code or launch Temporal. Prior dummy credential evidence remains in [credential-verification.md](security/credential-verification.md). Automate those dummy tests in a separately reviewed increment.
+
+## First live pilot before the credential broker is ready
+
+Run setup once on the AI-BOX. After reviewing the output, provide only the public-safe preview JSON (not logs or private data) to the architect. The architect may submit the exact generated documentation on a working branch, link a draft PR and comment on #24 through the existing GitHub connector. In that case the artifact is model-generated, publication is architect-mediated, and the PR is not attributed to the local GitHub App. The architect independently reviews the content and scope and records the outcome. No automatic issue closure or merge.
+
+The runtime assignment is explicitly pinned to issue #24, not an ordinary GitHub user assignment; native project auto-add is expected but board membership is not independently verified. Assignment is planning metadata, not execution authorization.
+
+## Direct publication gate (not activated)
+
+The code contains a bounded publication path, separate from inference. Do not attempt live publication until the developer App installation, exact permission scope, runtime credential broker, independent authorization and token delivery have been reviewed and verified under SEC-002/SEC-003. Do not supply an owner PAT, app signing key, environment-variable token, or plaintext persistent token file. The publisher expects a short-lived developer App installation token at `$CREDENTIALS_DIRECTORY/developer-installation-token` from a separately trusted service. The broker must verify the developer App identity and mint the token scoped to this one repository with only the required permissions. There is no broker or token-minting implementation in this increment. Token-prefix and repository-inventory checks do not independently establish app identity or permission scope; rely on the reviewed broker for that.
+
+The publisher requires an interactive approval of the exact preview fingerprint, revalidates the issue, requires unchanged main SHA, checks the installation repository inventory, and stops if a prior PR is found. It only creates branch ai-box/pilot-24, adds docs/examples/local-qwen-pilot.md, opens a draft PR and posts the response to issue #24. Model text cannot choose API routes, refs, filenames, command arguments, token, status or merge action. A failed API mutation does not retry; inspect the issue, branch and PR for partial results and reconcile manually. The fingerprint binds the proposed content; the local terminal confirmation is not the future independently authenticated passkey approval. Run only from a trusted reviewed release. Do not use the publisher for untrusted PR-supplied code.
+
+The developer App's PR write permission is documented as an accepted permission for issue commenting; test actual compatibility with the selected installation before enabling it. See [GitHub issue comments](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) and [installation token scoping](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app).
+
+## Design rationale and verification
+
+Related threats: T01, T02, T04, T05, T06, T07, T08, T09 and T12. Related decisions: SEC-002, SEC-003, GOV-005, GOV-007; issue #23. Proposed implementation choices: native TypeScript on Node avoids dependency installation; deterministic checks and a fixed loopback Ollama chat request separate proposal generation from side effects. OpenCode is useful later for isolated implementation work, but launching it now would introduce filesystem, shell, plugin and provider capabilities before the sandbox and broker are verified. A structured local diagnostic can help the operator without granting execution. One local inference at a time per checkout, timeout, output limit, explicit model choice, fixed pilot scope, no redirects and no retries reduce compute and injection risk. A lock is not a distributed lease; production isolation, egress controls, durable queue, authenticated authorization, protected audit storage, and independent review are still required.
+
+Tests cover valid output, malformed and extra fields, markup/link rejection, duplicate items, local model filtering, changed issue, invalid preview, installation repository scope, stale main, duplicate PR and mocked exact four-write publication order. Schema validation is not proof of factual correctness or absence of prompt injection. Real Ollama output, App credentials and live publishing must be verified on the AI-BOX; mocked responses and simulated PR numbers are not live evidence. Local execution errors and timeouts stop without automatic retries. Timeout does not guarantee that a remote model process immediately cancels generation. No paid service is enabled by this code.
+
+Reference APIs: [Ollama model listing](https://docs.ollama.com/api/tags), [chat request](https://docs.ollama.com/api/chat), [GitHub contents API](https://docs.github.com/en/rest/repos/contents).
