@@ -88,3 +88,12 @@ Sensitive operations require independent owner approval through a separate autho
 ## Proposed repository governance standard
 
 Prefer native GitHub controls where available on the current free public repository. Evaluate PR and issue templates, Conventional Commits, CODEOWNERS for sensitive paths (including CODEOWNERS itself), required checks and protected branches. Templates are guidance, not enforcement; deterministic checks must validate required metadata and security gates. GitHub teams require organization ownership; do not transfer the repository or grant permissions without owner approval. Logical agent roles are not GitHub teams or independent reviewers. Avoid owner self-review deadlocks and broad bypass privileges; design owner-only flagged-PR exceptions separately. Verify feature availability and enforcement before enabling rules. Keep policy validation outside untrusted PR control. Reference: https://docs.github.com/en/pull-requests/reference/managing-and-standardizing-pull-requests
+
+
+## Decision GOV-001 — Organization-based repository governance
+
+Status: owner-approved and repository transfer completed. Repository: https://github.com/Morville-Studios/project-manager-agent. Immutable repository ID 1499961954 retained. Rationale: enable team-based responsibility and centralized governance while maintaining a free-first public proof of concept. No paid plan or service activation without explicit owner authorization.
+
+Post-transfer checks confirmed open issues #1 and #4, PR #5, active main ruleset and organization connector installation in selected-repositories mode. A write to this documentation branch tests restored access. Exact selected repository list, organization owner membership, billing plan and project board configuration still require verification. Existing ruleset requires PRs and squash merges but zero approving reviews and no required status checks; final security enforcement remains pending.
+
+Organization owners are part of the administrative trust boundary. Protect the designated owner identity from automated suspension and do not allow agents to administer organization membership or teams. Team design, permission assignments and organization-level controls require separate review. Do not assume organization migration itself enforces separation of duties.
