@@ -31,13 +31,15 @@ As repository owner, open Settings > Rules > Rulesets > New branch ruleset. Sugg
 | Restrict creations | Off |
 | Restrict updates | Off |
 | Restrict deletions | On |
-| Require linear history | Off |
+| Require linear history | On |
+| Require merge queue | Off (deferred) |
 | Block force pushes | On |
 | Require a pull request before merging | On |
 | Required approvals | 0 (temporary) |
 | Dismiss stale pull request approvals when new commits are pushed | On |
 | Require review from specific teams | Off |
 | Require review from Code Owners | Off |
+| Restrict who can dismiss pull request reviews | Off (deferred) |
 | Require approval of the most recent reviewable push | Off |
 | Require conversation resolution before merging | On |
 | Require an additional approval for unattributed Copilot pull requests | On (effective when nonzero approvals required) |
@@ -49,6 +51,16 @@ As repository owner, open Settings > Rules > Rulesets > New branch ruleset. Sugg
 | Require code quality results | Off |
 | Require minimum code coverage | Off |
 | Require signed commits | Off |
+
+### Rationale and staged enforcement
+
+Keep creation/update restrictions off so legitimate PR merges can proceed without bypass privileges. Restrict deletion and force pushes to protect main. Enable linear history with squash-only merging for a clean, auditable history. Keep merge queue off until concurrent merge demand justifies it. Keep the bypass list empty, including owner and app bypasses.
+
+Zero approvals is temporary: the connector currently attributes PRs to the sole human owner, who cannot approve their own PR. Team, CODEOWNERS and latest-push approval requirements and review-dismissal restrictions must wait for independent identities and permission mapping (#6). Keep stale approval dismissal and conversation resolution enabled. The unattributed Copilot extra approval only takes effect with nonzero required approvals; leave automatic Copilot review off to avoid credit consumption.
+
+Defer required status checks and up-to-date branch enforcement until trusted checks exist and have passed test runs. Defer mandatory code scanning until CodeQL has successful results on supported code. Defer deployments until deployment environments exist, code quality and coverage until tools and baselines are agreed, and signed commits until all authorized identities can sign. Enterprise-only branch-name and commit-metadata restrictions are not required for bootstrap; evaluate free deterministic alternatives. No autonomous merging until enforcement is tested.
+
+On 2026-12-17, owner opened Settings > Rules > Rulesets > main, enabled Require linear history, expanded PR additional settings, retained other settings and saved. API readback of ruleset 29760522 confirmed active default-branch targeting, empty bypass list, deletion and force-push restrictions, linear history, squash-only PRs, zero approvals, stale approval dismissal, conversation resolution and unattributed Copilot extra approval. No required checks or scanning rules present. This verifies configuration, not runtime enforcement; track #1 and #10.
 
 Save the ruleset. Reopen it and verify Enforcement status is Active; a successful creation banner alone does not establish enforcement. If Disabled, select Active and save again. Confirm the repository permits squash merges. Record any UI or plan differences in issue #1 rather than silently substituting settings.
 
