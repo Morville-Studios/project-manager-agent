@@ -227,3 +227,8 @@ Write means Read and write. All unlisted permissions are No access, including Wo
 | morville-agent-integrator | 6264417 |
 
 Registration screenshots confirm all five apps and organization ownership. Planner form permissions were reviewed and owner confirmed other permission categories had no access. Other app registration screenshots do not establish saved permissions; verify each before installation. IDs are instance-specific identifiers, not credentials. Do not copy them when registering replacement apps. No private keys or client secrets should be generated until secure storage is established. Installation must initially select only project-manager-agent. Registration is not installation or activation. Credential handling, installation IDs, token scope, API operation compatibility, free-plan availability and negative enforcement tests remain pending. No autonomous execution or merging authorized.
+
+
+## 9. Automate AI-BOX preflight and local model pilot
+
+Use the [AI-BOX setup guide](ai-box-setup.md) for the dependency-free `npm run setup` preflight, optional local Qwen diagnostics and the pinned documentation-only pilot (#23 and #24). Follow the credential and authorization gates before enabling direct publication. Retain the historical manual dummy-credential verification evidence; this increment does not replace privileged tests or authorize production keys.
