@@ -76,3 +76,32 @@ test('publisher fails closed before any GitHub write on wrong token scope', asyn
   assert.equal(writes[2].payload.draft, true);
   assert.match(writes[3].payload.body, /pull\/99/);
 });
+
+test('validation reports only the field and reason, trims outer whitespace', () => {
+  assert.deepEqual(validateOutput({ ...good, summary: '  ' + good.summary + '  ' }), good);
+  assert.throws(() => validateOutput({ ...good, summary: 'Private raw string <hidden>' }), /summary contains unsupported punctuation/);
+  assert.throws(() => validateOutput({ ...good, checklist: ['Too short.', 'Valid second item.', 'Invalid / item.'] }), /checklist item 3 contains unsupported punctuation/);
+  assert.throws(() => validateOutput({ ...good, summary: 'x'.repeat(301) }), /summary length 301/);
+});
+
+test('local inference allows exactly one formatting retry with safe feedback', async () => {
+  const { inferValidated } = await import('../scripts/setup.ts');
+  const model = 'qwen3.8:27b';
+  const response = (output: unknown) => ({ done: true, model, message: { content: JSON.stringify(output) } });
+  const prompts: string[] = [], notices: string[] = [];
+  const result = await inferValidated(async prompt => {
+    prompts.push(prompt);
+    return response(prompts.length === 1 ? { ...good, summary: 'Invalid / PRIVATE_RAW_TEXT' } : good);
+  }, model, notice => notices.push(notice));
+  assert.deepEqual(result, good);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /summary contains unsupported punctuation/);
+  assert.ok(!prompts[1].includes('PRIVATE_RAW_TEXT'));
+  assert.ok(!notices.join(' ').includes('PRIVATE_RAW_TEXT'));
+  let attempts = 0;
+  await assert.rejects(() => inferValidated(async () => { attempts++; return response({}); }, model, () => {}), /Expected exactly/);
+  assert.equal(attempts, 2);
+  attempts = 0;
+  await assert.rejects(() => inferValidated(async () => { attempts++; throw new Error('network failure'); }, model, () => {}), /network failure/);
+  assert.equal(attempts, 1);
+});
