@@ -77,3 +77,14 @@ Enforce through a dedicated deterministic security function, never general-purpo
 Before activation, agree exact objective evidence criteria, thresholds, deduplication, scope, permission model, notification and recovery mechanisms. Fail closed on uncertain identity or evidence. Test owner exemption, false positives, repeated events, unauthorized requests, audit integrity and restoration. No suspension capability is authorized for live use until implementation is reviewed and tested.
 
 All material architecture and security decisions must be recorded in version-controlled documentation via PR, with decision status, rationale, threat references, alternatives or tradeoffs, and verification criteria. Distinguish owner-approved policy from proposed design and implemented controls.
+
+
+## Decision SEC-002 — Independent passkey authorization
+
+Status: owner-approved policy; implementation pending. Related threats: T01, T05, T08, T11.
+
+Sensitive operations require independent owner approval through a separate authorization page using passkeys with user verification. Bind each approval to the exact operation and immutable scope/revision; reject replay, expiry and unauthorized identity. Chat instructions and project status are not authorization. Prefer phishing-resistant authentication over passwords or chat confirmation. Passkeys alone do not prove a particular physical device (synced credentials are possible); registered-device binding, enrollment, recovery and revocation design remain open. Test unauthorized, modified, replayed and expired requests and recovery before activation.
+
+## Proposed repository governance standard
+
+Prefer native GitHub controls where available on the current free public repository. Evaluate PR and issue templates, Conventional Commits, CODEOWNERS for sensitive paths (including CODEOWNERS itself), required checks and protected branches. Templates are guidance, not enforcement; deterministic checks must validate required metadata and security gates. GitHub teams require organization ownership; do not transfer the repository or grant permissions without owner approval. Logical agent roles are not GitHub teams or independent reviewers. Avoid owner self-review deadlocks and broad bypass privileges; design owner-only flagged-PR exceptions separately. Verify feature availability and enforcement before enabling rules. Keep policy validation outside untrusted PR control. Reference: https://docs.github.com/en/pull-requests/reference/managing-and-standardizing-pull-requests
