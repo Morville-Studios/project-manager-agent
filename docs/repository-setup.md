@@ -1,5 +1,7 @@
 # Repository setup guide
 
+Terminology: AI-BOX is the generic local compute host running AI inference, orchestration and trusted services. Use AI-BOX in public guides and architecture documentation rather than personal machine names. Actual hostnames are deployment-specific and belong in local configuration.
+
 This guide records the intended bootstrap configuration for the public proof of concept. It is not evidence that settings have been saved or tested. See issue #1 for verification. Prefer free GitHub features and do not enable paid services without explicit owner approval.
 
 ## 1. Create and connect the repository
