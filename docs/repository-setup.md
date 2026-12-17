@@ -167,3 +167,20 @@ For each team, enter its name and description, select visibility and parent sett
 Native roles above are proposals, not assigned permissions or sufficient enforcement. QA and security require issue/PR reporting; use narrowly scoped reporting identities or brokered operations as needed. CODEOWNERS teams need explicit write access to qualify as code owners; do not elevate reviewers merely to satisfy CODEOWNERS without reviewing alternatives. GitHub Apps are separate from human teams. Never share owner credentials with agents. Do not grant agent organization administration, arbitrary collaborator management or merge bypass. Keep owner-only security exceptions and restricted clean-PR merging as separate enforcement paths.
 
 Track remaining permission mapping and verification in issue #6. Do not enable autonomous execution or merging based solely on team creation.
+
+## 7. Native security configuration
+
+Under repository Settings > Advanced Security, use the free public-repository capabilities per GOV-006. Stop on any billing prompt. Settings can appear only after prerequisites are enabled; revisit the page after each group.
+
+1. Enable private vulnerability reporting.
+2. Enable dependency graph, then Dependabot alerts, security updates and grouped security updates.
+3. Enable newly exposed malware alerts and Prevent direct alert dismissals under Dependabot.
+4. Open Dependabot auto-triage rules. Disable Dismiss low-impact alerts for development-scoped dependencies; keep Dismiss package malware alerts disabled. Development dependencies can affect agent and CI security. Do not silently dismiss findings.
+5. Under Code Security > CodeQL analysis > Set up > Default setup, use automatic language detection, default high-precision queries, standard GitHub runner and native scan event defaults. Enable CodeQL. A documentation-only repository may show no supported languages; verify first scan when supported code reaches main.
+6. Enable Prevent direct alert dismissals separately under Code Security.
+7. Retain existing Secret Protection and push protection. Retain Copilot Autofix as suggestions only, subject to normal review. Retain displayed code scanning failure thresholds (High or higher security alerts; Only errors standard alerts) pending enforcement design. Do not grant extra alert access.
+8. Leave automatic dependency submission disabled and defer Dependabot version-update configuration until application dependencies exist. Save changes.
+
+Evidence: screenshots showed private reporting, dependency graph, Dependabot alerts/security updates/grouping enabled; initial secret protection and push protection enabled; CodeQL default setup options and no supported languages. Owner confirmed disabling the enabled low-impact dismissal preset, enabling CodeQL, malware alerts and both direct-dismissal prevention controls. The malware dismissal preset was already disabled. Retained settings are intended configuration, not independently reverified. No paid activation reported; billing/plan status not independently verified.
+
+Verification pending: first successful CodeQL scan, dependency and malware alert behavior, secret push protection and dismissal authorization, required check provenance and merge blocking. Configuration alone is not enforcement. Do not introduce real secrets or malware to test. Track issue #12 and #10. Native automated update PRs must comply with GOV-005 before merge; design issue association without trusting bot-authored text as authorization.
