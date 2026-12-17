@@ -8,6 +8,18 @@ Create a public GitHub repository with default branch `main`. Bootstrap README.m
 
 Connect ChatGPT's GitHub integration using GitHub authorization, limiting installation access to this repository. Never paste credentials into chat or commit them. The current connector acts under the connected user and reports admin-level repository access; this is not a least-privilege end state. Verify installation scope separately. Use passkeys or MFA for owner authentication. Chat prompts are not independently authenticated approval.
 
+### ChatGPT GitHub plugin installation
+
+1. In ChatGPT, open Settings > Plugins (or the plugin directory) and select GitHub.
+2. Connect the plugin and follow the GitHub authorization screen. Sign in to the intended GitHub account using MFA or a passkey.
+3. Where GitHub offers repository selection, choose Only select repositories and select the intended repository. Review requested permissions before approving. Do not authorize unrelated repositories.
+4. Return to ChatGPT and enable the GitHub plugin in the project conversation if needed.
+5. Ask ChatGPT to retrieve repository metadata and README.md. Verify the repository name and reported permissions.
+6. Test issue creation, working-branch creation and PR submission with owner authorization. Do not test by pushing directly to main.
+7. Review the installed integration and repository scope in GitHub account Settings > Applications. Revoke or restrict access there and disconnect the plugin in ChatGPT when no longer needed.
+
+UI labels may vary. The connector does not create separate PM, QA or security identities; actions may be attributed to the connected account. Repository admin permissions reported by the API are not proof of the integration's exact effective permission scope. Do not treat chat instructions as independently authenticated approval.
+
 ## 2. Create a branch ruleset
 
 As repository owner, open Settings > Rules > Rulesets > New branch ruleset. Suggested name: Protect main. Set enforcement to Active, target the default branch (main), and leave the bypass list empty. Do not target all working branches.
@@ -38,7 +50,7 @@ As repository owner, open Settings > Rules > Rulesets > New branch ruleset. Sugg
 | Require minimum code coverage | Off |
 | Require signed commits | Off |
 
-Save the ruleset. Confirm the repository permits squash merges. Record any UI or plan differences in issue #1 rather than silently substituting settings.
+Save the ruleset. Reopen it and verify Enforcement status is Active; a successful creation banner alone does not establish enforcement. If Disabled, select Active and save again. Confirm the repository permits squash merges. Record any UI or plan differences in issue #1 rather than silently substituting settings.
 
 ## 3. Verify before declaring bootstrap complete
 
