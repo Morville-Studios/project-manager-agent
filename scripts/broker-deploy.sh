@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Owner-operated bootstrap only. No persistent service or agent-accessible API.
+set -euo pipefail
+export LC_ALL=C
+umask 077
+fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
+mode="${1:---prepare}"
+[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify ) ]] || fail 'Expected --prepare or --verify.'
+[[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
+scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+repo="$(dirname "$scriptdir")"
+[[ "$(git -C "$repo" branch --show-current)" == main ]] || fail 'Use reviewed merged main.'
+[[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || fail 'Tracked checkout changes present; review before deployment.'
+for tool in sudo systemd-run systemd-creds systemctl systemd-analyze realpath stat getent; do
+  command -v "$tool" >/dev/null || fail 'Required local tool missing.'
+done
+trusted_path() {
+  local path="$1" owner mode
+  while :; do
+    read -r owner mode < <(stat -Lc '%u %a' "$path") || return 1
+    [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 8#22) == 0 )) || return 1
+    [[ "$path" == / ]] && break
+    path="$(dirname "$path")"
+  done
+}
+node=''
+for candidate in /usr/bin/node /usr/local/bin/node "$(command -v node || true)"; do
+  [[ -n "$candidate" && -x "$candidate" ]] || continue
+  resolved="$(realpath -e -- "$candidate")"
+  trusted_path "$resolved" || continue
+  if env -i PATH=/usr/bin:/bin "$resolved" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)'; then node="$resolved"; break; fi
+done
+[[ -n "$node" ]] || fail 'No root-owned Node.js >=22.18 runtime found; do not copy a user-managed runtime or weaken ProtectHome.'
+printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
+  'No worker credentials, background service or write token will be created.'
+read -r -p 'Type DEPLOY to approve the root-owned deployment: ' approval
+[[ "$approval" == DEPLOY ]] || fail 'Deployment not approved.'
+read -r -p 'Encryption profile: type TPM2 (preferred) or HOST (standard, weaker offline theft protection): ' profile_choice
+store=/etc/credstore.encrypted/project-manager-agent
+case "$profile_choice" in
+  TPM2) profile=host+tpm2; credential="$store/developer-app-tpm2.cred"
+    tpm="$(systemd-analyze has-tpm2 2>/dev/null)" || fail 'TPM2 not available; no downgrade.'
+    [[ "${tpm%%$'\n'*}" == yes ]] || fail 'TPM2 not detected; no downgrade.';;
+  HOST) profile=host; credential="$store/developer-app-host.cred";;
+  *) fail 'Explicit profile required.';;
+esac
+sudo -v || fail 'Local privilege authentication failed.'
+[[ "$(sudo -n stat -c '%u:%a' /var/lib/systemd/credential.secret)" == '0:400' ]] || fail 'Existing host key absent or unexpected permissions.'
+dest=/opt/project-manager-agent-broker
+[[ ! -L "$dest" ]] || fail 'Deployment path is a symlink.'
+sudo -n install -d -o root -g root -m 0755 "$dest"
+trusted_path "$dest" || fail 'Deployment directory is not root-owned and protected.'
+for file in credential-broker.ts broker-service.ts; do
+  [[ ! -L "$dest/$file" ]] || fail 'Existing deployment file is a symlink.'
+  sudo -n install -o root -g root -m 0644 "$scriptdir/$file" "$dest/$file"
+done
+# Only fixed GitHub API addresses and the Ubuntu resolved DNS stub may be reached.
+# Resolve on the trusted host immediately before startup; a DNS/IP change fails closed.
+mapfile -t addresses < <(getent ahostsv4 api.github.com | awk '{print $1}' | sort -u)
+[[ "${#addresses[@]}" -ge 1 && "${#addresses[@]}" -le 16 ]] || fail 'GitHub API IPv4 resolution failed or exceeded bound.'
+allow=(127.0.0.53/32)
+for address in "${addresses[@]}"; do
+  "$node" -e 'const n=require("node:net"); const p=process.argv[1];const a=p.split(".").map(Number);if(!n.isIPv4(p)||a[0]===0||a[0]===10||a[0]===127||a[0]>=224||(a[0]===169&&a[1]===254)||(a[0]===172&&a[1]>=16&&a[1]<=31)||(a[0]===192&&a[1]===168)||(a[0]===100&&a[1]>=64&&a[1]<=127))process.exit(1)' "$address" ||
+    fail 'GitHub address resolution returned an unexpected non-public IPv4 address.'
+  allow+=("$address/32")
+done
+sandbox=(-p DynamicUser=yes -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes
+  -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes
+  -p ProtectControlGroups=yes -p RestrictAddressFamilies='AF_UNIX AF_INET AF_INET6'
+  -p CapabilityBoundingSet= -p UMask=0077 -p RuntimeMaxSec=150s -p TimeoutStartSec=30s
+  -p LimitCORE=0 -p IPAddressDeny=any -p "IPAddressAllow=${allow[*]}"
+  -p 'UnsetEnvironment=NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED SSL_CERT_FILE SSL_CERT_DIR NODE_USE_ENV_PROXY LD_PRELOAD LD_LIBRARY_PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy')
+tmp="$(mktemp -d /tmp/ai-box-broker-deploy.XXXXXXXX)"
+suffix="${tmp##*.}"
+[[ "$suffix" =~ ^[[:alnum:]]{8}$ ]] || fail 'Unexpected temporary path.'
+listener=''
+provision=''
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ -n "$listener" ]]; then kill "$listener" 2>/dev/null || true; wait "$listener" 2>/dev/null || true; fi
+  if [[ -n "$provision" ]]; then sudo -n rm -f -- "$provision/key.cred" && sudo -n rmdir -- "$provision" || rc=1; fi
+  sudo -n rm -f -- "$tmp/dummy.cred" || rc=1
+  rm -f -- "$tmp/port"; rmdir -- "$tmp" || rc=1
+  [[ "$rc" == 0 ]] || printf 'Deployment stopped or cleanup incomplete; inspect sanitized status.\n' >&2
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+# Controlled loopback listener demonstrates that the denied endpoint really exists.
+"$node" -e 'const net=require("node:net");const s=net.createServer(c=>c.end());s.listen(0,"127.0.0.1",()=>console.log(s.address().port));' > "$tmp/port" &
+listener=$!
+for _ in {1..20}; do [[ -s "$tmp/port" ]] && break; sleep .1; done
+read -r port < "$tmp/port" || fail 'Loopback test listener failed.'
+[[ "$port" =~ ^[0-9]{4,5}$ ]] || fail 'Invalid probe port.'
+positive_probe() {
+  "$node" -e 'const s=require("node:net").connect(Number(process.argv[1]),"127.0.0.1");s.setTimeout(1500);s.on("connect",()=>{s.destroy();process.exit(0)});s.on("error",()=>process.exit(1));s.on("timeout",()=>process.exit(1));' "$port"
+}
+positive_probe || fail 'Loopback listener not reachable by owner.'
+printf '%s' 'AI-BOX-BROKER-DEPLOYMENT-DUMMY' | sudo -n systemd-creds encrypt --with-key="$profile" --name=developer-app-key - "$tmp/dummy.cred"
+run_broker() {
+  local unit="$1" encrypted="$2"; shift 2
+  sudo -n systemd-run --unit="$unit" --wait --pipe --collect "${sandbox[@]}" \
+    -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "$dest/broker-service.ts" "$@"
+}
+run_broker "ai-box-broker-deploy-$suffix" "$tmp/dummy.cred" --self-test "$port"
+positive_probe || fail 'Loopback listener became unavailable; denial proof inconclusive.'
+printf '%s\n' 'PASS: Root-owned broker service smoke test and controlled network denial completed.'
+if [[ "$mode" == --prepare ]]; then
+  printf '%s\n' 'No real credential provisioned or GitHub API request made. Live verification is a separate owner-operated gate.'
+  exit 0
+fi
+
+# The owner must separately approve this manual read-only bootstrap, not a model or chat instruction.
+read -r -p 'Confirm independently authenticated owner-operated read-only bootstrap is approved. Type READONLY: ' approval
+[[ "$approval" == READONLY ]] || fail 'Live bootstrap not approved.'
+if sudo -n test -L /etc/credstore.encrypted || sudo -n test -L "$store"; then fail 'Credential directory is a symlink.'; fi
+if ! sudo -n test -d /etc/credstore.encrypted; then sudo -n install -d -o root -g root -m 0700 /etc/credstore.encrypted; fi
+parent_meta="$(sudo -n stat -c '%u:%a' /etc/credstore.encrypted)"
+[[ "$parent_meta" =~ ^0:([0-7]{3,4})$ ]] && (( (8#${BASH_REMATCH[1]} & 8#22) == 0 )) || fail 'Credential store parent is not protected.'
+if ! sudo -n test -d "$store"; then sudo -n install -d -o root -g root -m 0700 "$store"; fi
+[[ "$(sudo -n stat -c '%u:%a:%F' "$store")" == '0:700:directory' ]] || fail 'Unexpected dedicated credential store permissions.'
+if sudo -n test -L "$credential"; then fail 'Encrypted credential path is a symlink.'; fi
+if ! sudo -n test -f "$credential"; then
+  printf '%s\n' 'Install the developer App on ONLY project-manager-agent and generate its key in authenticated GitHub settings. Never paste it here.'
+  read -r -e -p 'Local downloaded private key file path (not the key text): ' keyfile
+  [[ -f "$keyfile" && ! -L "$keyfile" && "$(stat -c %u "$keyfile")" == "$(id -u)" ]] || fail 'Expected owner-owned regular key file.'
+  [[ "$(stat -c %s "$keyfile")" -gt 0 && "$(stat -c %s "$keyfile")" -le 16384 ]] || fail 'Unexpected key file size.'
+  chmod 600 -- "$keyfile"
+  provision="$(sudo -n mktemp -d "$store/.ai-box-dev.XXXXXXXX")"
+  [[ "$provision" == "$store"/.ai-box-dev.* ]] || fail 'Unexpected provisioning path.'
+  # Pass plaintext via stdin, not args/environment/logs. No overwrite of existing credential.
+  cat -- "$keyfile" | sudo -n systemd-creds encrypt --with-key="$profile" --name=developer-app-key - "$provision/key.cred"
+  sudo -n chmod 600 "$provision/key.cred"
+  sudo -n ln -- "$provision/key.cred" "$credential"
+  printf '%s\n' 'Encrypted credential provisioned. Retain/remove the downloaded plaintext under owner-controlled recovery policy; never upload or commit it.'
+fi
+[[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
+run_broker "ai-box-broker-live-$suffix" "$credential" --verify-read-only
+printf '%s\n' 'PASS: Owner-operated read-only broker verification complete. No write token, PR, autonomous service or worker credential issued.'
