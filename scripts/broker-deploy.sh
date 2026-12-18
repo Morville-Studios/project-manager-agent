@@ -24,14 +24,42 @@ trusted_path() {
     path="$(dirname "$path")"
   done
 }
-node=''
-for candidate in /usr/bin/node /usr/local/bin/node "$(command -v node || true)"; do
-  [[ -n "$candidate" && -x "$candidate" ]] || continue
-  resolved="$(realpath -e -- "$candidate")"
-  trusted_path "$resolved" || continue
-  if env -i PATH=/usr/bin:/bin "$resolved" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)'; then node="$resolved"; break; fi
-done
-[[ -n "$node" ]] || fail 'No root-owned Node.js >=22.18 runtime found; do not copy a user-managed runtime or weaken ProtectHome.'
+find_trusted_node() {
+  local candidate resolved
+  node=''
+  for candidate in /usr/bin/node /usr/local/bin/node "$(command -v node || true)"; do
+    [[ -n "$candidate" && -x "$candidate" ]] || continue
+    resolved="$(realpath -e -- "$candidate")"
+    trusted_path "$resolved" || continue
+    if env -i PATH=/usr/bin:/bin "$resolved" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)'; then node="$resolved"; return 0; fi
+  done
+  return 1
+}
+apt_candidate_supported() {
+  local version="${1#*:}" major minor
+  [[ "$1" =~ ^[0-9A-Za-z.+:~_-]+$ && "$version" =~ ^([0-9]{1,3})\.([0-9]{1,3})\. ]] || return 1
+  major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"
+  (( 10#$major > 22 || (10#$major == 22 && 10#$minor >= 18) ))
+}
+if ! find_trusted_node; then
+  printf '%s\n' 'No root-owned Node.js >=22.18 runtime found. The interactive Node runtime will not be copied or changed.'
+  [[ -x /usr/bin/apt-cache && -x /usr/bin/apt-get ]] || fail 'No supported system package manager; arrange a trusted system runtime separately.'
+  policy="$(/usr/bin/apt-cache policy nodejs)"
+  version="$(printf '%s\n' "$policy" | awk '/^[[:space:]]*Candidate:/ {print $2; exit}')"
+  printf '%s\n' "$policy"
+  apt_candidate_supported "$version" || fail 'Existing APT configuration has no eligible Node.js >=22.18 candidate. Review package sources/cache; this script will not add repositories or update them.'
+  apt_options=(--no-install-recommends --no-remove -o APT::Get::AllowUnauthenticated=false
+    -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false)
+  printf '%s\n' 'Proposed system package installation (simulation only):'
+  /usr/bin/apt-get -s "${apt_options[@]}" install "nodejs=$version" || fail 'System package installation simulation failed.'
+  printf '%s\n' 'Review the existing package source and simulated dependency changes. No repository additions, removals, unsigned packages or forced yes.'
+  read -r -p 'Type INSTALL-NODE to approve the exact system Node package installation: ' install_approval
+  [[ "$install_approval" == INSTALL-NODE ]] || fail 'System Node installation not approved.'
+  sudo -v || fail 'Local privilege authentication failed.'
+  sudo -n /usr/bin/apt-get "${apt_options[@]}" install "nodejs=$version" || fail 'System Node installation failed; review APT status.'
+  find_trusted_node || fail 'Installed runtime still does not meet trusted path/version requirements.'
+fi
+printf 'Trusted broker Node runtime: %s (%s)\n' "$node" "$(env -i PATH=/usr/bin:/bin "$node" --version)"
 printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
   'No worker credentials, background service or write token will be created.'
 read -r -p 'Type DEPLOY to approve the root-owned deployment: ' approval
