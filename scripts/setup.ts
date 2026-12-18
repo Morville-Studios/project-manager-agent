@@ -108,6 +108,50 @@ function command(name: string, args: string[]) {
   catch { return ''; }
 }
 
+// Context capacity and generation budget are independent. The setup schema stays small.
+const setupOutputTokens = 4096;
+const maxAllowedContext = 65536;
+export function recommendedModel(models: string[], workload: 'setup' | 'development' = 'setup') {
+  const preference = workload === 'development'
+    ? ['qwen3.8:27b-64k', 'qwen3.8:27b-32k', 'qwen3.8:27b']
+    : ['qwen3.8:27b-32k', 'qwen3.8:27b-64k', 'qwen3.8:27b'];
+  return preference.find(name => models.includes(name)) ?? null;
+}
+
+export function resolveContext(model: string, details: any) {
+  if (!details || typeof details !== 'object' || details.remote_host || details.remote_model)
+    fail('Model details unavailable or indicate a remote model.');
+  if (Array.isArray(details.capabilities) && !details.capabilities.includes('completion'))
+    fail('Selected model does not support text completion.');
+  const declared = model.match(/(?:-|:)([0-9]+)k$/i);
+  const tagged = declared ? Number(declared[1]) * 1024 : null;
+  const parameters = typeof details.parameters === 'string' ? details.parameters : '';
+  const lines = parameters.split(/\r?\n/).filter((line: string) => /^\s*num_ctx(?:\s|$)/.test(line));
+  const match = lines.length === 1 ? lines[0].match(/^\s*num_ctx\s+(\d+)\s*$/) : null;
+  if (lines.length && !match) fail('Model context parameter is ambiguous or invalid.');
+  const configuredContext = match ? Number(match[1]) : null;
+  if (tagged !== null && tagged !== configuredContext)
+    fail('Model context tag does not match its explicit num_ctx configuration.');
+  const requestedContext = configuredContext ?? 8192;
+  if (!Number.isSafeInteger(requestedContext) || requestedContext < 8192 || requestedContext > maxAllowedContext)
+    fail('Selected context is outside the setup policy of 8192–65536 tokens.');
+  const architecture = details.model_info?.['general.architecture'];
+  const native = typeof architecture === 'string' ? details.model_info?.[architecture + '.context_length'] : undefined;
+  const nativeContext = Number.isSafeInteger(native) && native > 0 ? native as number : null;
+  if (nativeContext !== null && requestedContext > nativeContext) fail('Requested context exceeds the reported model capacity.');
+  return { configuredContext, nativeContext, requestedContext, outputTokens: setupOutputTokens };
+}
+
+export function verifyRunningContext(model: string, requestedContext: number, inventory: any) {
+  const rows = Array.isArray(inventory?.models) ? inventory.models.filter((m: any) => m?.name === model || m?.model === model) : [];
+  if (rows.length !== 1 || rows[0].context_length !== requestedContext)
+    fail('Ollama did not report the exact requested running context. No result accepted.');
+  const row = rows[0];
+  return { observedContext: row.context_length as number,
+    modelBytes: Number.isSafeInteger(row.size) && row.size >= 0 ? row.size : null,
+    vramBytes: Number.isSafeInteger(row.size_vram) && row.size_vram >= 0 ? row.size_vram : null };
+}
+
 async function preflight() {
   const tools = ['git', 'systemctl', 'systemd-creds', 'ollama', 'opencode', 'docker', 'podman', 'temporal'];
   const groups = command('id', ['-nG']).split(/\s+/);
@@ -125,7 +169,7 @@ async function preflight() {
   };
   let models: string[] = [];
   try { models = localModels((await json(ollama + '/api/tags')).models); } catch { /* no network fallback */ }
-  console.log(JSON.stringify({ checks, eligibleLocalQwenModels: models, note: 'Presence/configuration checks only; isolation, cloud egress and runtime health are not established.' }, null, 2));
+  console.log(JSON.stringify({ checks, eligibleLocalQwenModels: models, recommendedSetupModel: recommendedModel(models), preferredDevelopmentModel: recommendedModel(models, 'development'), note: 'Presence/configuration checks only; isolation, cloud egress and runtime health are not established.' }, null, 2));
   return { models, checks };
 }
 
@@ -133,6 +177,27 @@ async function ask(prompt: string) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) fail('Interactive local terminal required.');
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try { return (await rl.question(prompt)).trim(); } finally { rl.close(); }
+}
+
+async function selectModel(models: string[]) {
+  if (!models.length) fail('No eligible installed Qwen model. No download or cloud fallback.');
+  const recommended = recommendedModel(models);
+  const answer = models.length === 1 ? models[0] : await ask(recommended
+    ? 'Type an exact installed local Qwen tag, or press Enter for ' + recommended + ': '
+    : 'Type an exact installed local Qwen tag: ');
+  const model = answer || recommended;
+  if (!model || !models.includes(model)) fail('Model not in local allowlist.');
+  return model;
+}
+
+async function inspectContext(model: string) {
+  const details = await json(ollama + '/api/show', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model })
+  });
+  const context = resolveContext(model, details);
+  console.log('Model context profile: ' + JSON.stringify({ model, ...context }));
+  return context;
 }
 
 function readPreview() {
@@ -181,14 +246,25 @@ export async function inferValidated(request: (systemPrompt: string) => Promise<
 async function infer(model: string, input: unknown) {
   // No GitHub credential, local file contents, tools, external provider or raw system data is sent.
   if (await ask('Confirm the trusted Ollama server is configured for local-only inference (cloud disabled). Type LOCAL: ') !== 'LOCAL') fail('Local-only inference not confirmed.');
-  return inferValidated(systemPrompt => json(ollama + '/api/chat', {
+  const context = await inspectContext(model);
+  if (context.requestedContext === maxAllowedContext &&
+      await ask('64K context can use more memory. Run one sequential workload at this size? Type 64K: ') !== '64K') fail('64K context not confirmed.');
+  return inferValidated(async systemPrompt => {
+    const response = await json(ollama + '/api/chat', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, stream: false, keep_alive: '5m',
-      options: { temperature: 0.1, num_predict: 4096 },
+      options: { temperature: 0.1, num_ctx: context.requestedContext, num_predict: context.outputTokens },
       format: outputSchema,
       messages: [{ role: 'system', content: systemPrompt },
         { role: 'user', content: JSON.stringify(input) }] })
-  }, 600000), model);
+    }, 600000);
+    // Keep-alive lets us verify actual loaded context; metadata alone does not establish runtime behavior.
+    const runtime = verifyRunningContext(model, context.requestedContext, await json(ollama + '/api/ps'));
+    console.log('Observed runtime: ' + JSON.stringify({ model, ...runtime,
+      promptTokens: Number.isSafeInteger(response?.prompt_eval_count) ? response.prompt_eval_count : null,
+      generatedTokens: Number.isSafeInteger(response?.eval_count) ? response.eval_count : null }));
+    return response;
+  }, model);
 }
 
 function prepareState() {
@@ -203,9 +279,7 @@ async function locked(fn: () => Promise<void>) {
 }
 
 async function diagnose(models: string[], checks: Awaited<ReturnType<typeof preflight>>['checks']) {
-  if (!models.length) fail('No eligible installed Qwen model. No download or cloud fallback.');
-  const model = models.length === 1 ? models[0] : await ask('Type an exact installed local Qwen tag: ');
-  if (!models.includes(model)) fail('Model not in local allowlist.');
+  const model = await selectModel(models);
   if (await ask('Ask local Qwen for read-only guidance (maximum two attempts) based on categorical checks? Type RUN: ') !== 'RUN') return;
   // Send categorical presence/configuration only, not raw command output, hostnames, paths or credentials.
   const { node: _node, ...categorical } = checks;
@@ -218,9 +292,7 @@ async function generate(models: string[]) {
     console.log('Reusing existing preview. Delete it explicitly to request new inference.');
     console.log(JSON.stringify(readPreview(), null, 2)); return;
   }
-  if (!models.length) fail('No eligible installed Qwen model. No download or cloud fallback.');
-  const model = models.length === 1 ? models[0] : await ask('Type an exact installed local Qwen tag: ');
-  if (!models.includes(model)) fail('Model not in local allowlist.');
+  const model = await selectModel(models);
   const issueDigest = validateIssue(await github(repoPath + '/issues/24'));
   const base = await currentBase();
   if (await ask('Run local inference for reviewed issue #24 (maximum two attempts) using ' + model + '? Type RUN: ') !== 'RUN') return;

@@ -105,3 +105,46 @@ test('local inference allows exactly one formatting retry with safe feedback', a
   await assert.rejects(() => inferValidated(async () => { attempts++; throw new Error('network failure'); }, model, () => {}), /network failure/);
   assert.equal(attempts, 1);
 });
+
+test('recommend 32K for setup and 64K for development without pulling models', async () => {
+  const { recommendedModel } = await import('../scripts/setup.ts');
+  const models = ['qwen3.8:27b', 'qwen3.8:27b-64k', 'qwen3.8:27b-32k'];
+  assert.equal(recommendedModel(models), 'qwen3.8:27b-32k');
+  assert.equal(recommendedModel(models, 'development'), 'qwen3.8:27b-64k');
+  assert.equal(recommendedModel(['qwen3.8:27b-32k'], 'development'), 'qwen3.8:27b-32k');
+  assert.equal(recommendedModel(['qwen3:8b']), null);
+});
+test('context policy verifies configured variants and independently bounds generation', async () => {
+  const { resolveContext } = await import('../scripts/setup.ts');
+  const metadata = { parameters: 'temperature 0.1\nnum_ctx 65536', capabilities: ['completion'],
+    model_info: { 'general.architecture': 'qwen', 'qwen.context_length': 262144 } };
+  assert.deepEqual(resolveContext('qwen3.8:27b-64k', metadata), {
+    configuredContext: 65536, nativeContext: 262144, requestedContext: 65536, outputTokens: 4096
+  });
+  assert.equal(resolveContext('qwen3.8:27b-32k', { parameters: 'num_ctx 32768' }).requestedContext, 32768);
+  assert.equal(resolveContext('qwen3.8:27b', {}).requestedContext, 8192);
+  assert.throws(() => resolveContext('qwen3.8:27b-64k', { parameters: 'num_ctx 32768' }), /does not match/);
+  assert.throws(() => resolveContext('qwen3.8:27b-64k', {}), /does not match/);
+  assert.throws(() => resolveContext('qwen3.8:27b-64k', { ...metadata, model_info: { 'general.architecture': 'qwen', 'qwen.context_length': 32768 } }), /exceeds/);
+  assert.throws(() => resolveContext('qwen3.8:27b', { parameters: 'num_ctx 131072' }), /outside/);
+  assert.throws(() => resolveContext('qwen3.8:27b', { parameters: 'num_ctx 32768\nnum_ctx 65536' }), /ambiguous/);
+  assert.throws(() => resolveContext('qwen3.8:27b', { remote_host: 'example.com' }), /remote/);
+});
+test('running context must exactly match requested size; missing or mismatched evidence rejects result', async () => {
+  const { verifyRunningContext } = await import('../scripts/setup.ts');
+  const model = 'qwen3.8:27b-64k';
+  assert.deepEqual(verifyRunningContext(model, 65536, { models: [{ name: model, context_length: 65536, size: 200, size_vram: 100 }] }),
+    { observedContext: 65536, modelBytes: 200, vramBytes: 100 });
+  for (const row of [{ name: model, context_length: 32768 }, { name: model }, { name: 'wrong', context_length: 65536 }])
+    assert.throws(() => verifyRunningContext(model, 65536, { models: [row] }), /exact requested/);
+  assert.throws(() => verifyRunningContext(model, 65536, { models: [] }), /exact requested/);
+});
+test('token-limited responses are never accepted even if their JSON is valid', async () => {
+  const { inferValidated } = await import('../scripts/setup.ts');
+  let attempts = 0;
+  await assert.rejects(() => inferValidated(async () => {
+    attempts++;
+    return { done: true, done_reason: 'length', model: 'qwen3.8:27b', message: { content: JSON.stringify(good) } };
+  }, 'qwen3.8:27b', () => {}), /token limit/);
+  assert.equal(attempts, 2);
+});
