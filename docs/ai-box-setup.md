@@ -104,34 +104,152 @@ References: [systemd credentials](https://www.freedesktop.org/software/systemd/m
 
 ## Owner-operated developer App bootstrap (issue #31)
 
-The owner explicitly approved a narrow, one-time read-only bootstrap using separately authenticated GitHub settings and local sudo authentication. This exception is not the autonomous passkey approval mechanism described by SEC-002. Work execution, writes/merges and the other four App identities remain disabled.
+Status: **verified** for one-time owner-operated read-only bootstrap on AI-BOX (`#31`, `SEC-003`, `GOV-006`). This exception is not the autonomous passkey approval mechanism described by `SEC-002`. Work execution, writes/merges, and the other four App identities remain disabled.
 
-Use a reviewed, merged main checkout. The command below performs deployment and dummy service checks before requesting any real key:
+For key rotation, revocation, and recovery procedures, see [credential-rotation.md](security/credential-rotation.md).
+
+### 1. Fresh AI-BOX setup and verification procedure
+
+Run all commands from a clean, reviewed checkout of merged `main` as the non-root owner in an interactive terminal:
 
 ```sh
-npm run setup:broker-live
+git checkout main
+git pull --ff-only
 ```
 
-If only the deployment/sandbox smoke test is desired, run `npm run setup:broker-deploy` instead. This stops before key provisioning and GitHub requests. Both commands explicitly confirm DEPLOY, encryption profile (TPM2 preferred, HOST explicitly selected for weaker standard profile), and local sudo authentication. They check tracked checkout cleanliness, require a root-owned Node.js >=22.18 executable and protected ancestor paths, and install only the two reviewed broker modules under /opt/project-manager-agent-broker (root-owned). They do not add users or enable a permanent service. System Node package installation is explicitly optional, only when the trust/version check finds no suitable runtime. If no trusted Node runtime is available, the setup first checks the existing APT candidate. It shows the package source and simulated exact-version dependency plan, requires explicit INSTALL-NODE approval and local sudo authentication, and installs only via the existing authenticated package configuration (no new repositories, cache update, removals, unauthenticated packages or forced yes). If no eligible candidate exists, stop and arrange a reviewed system installation; do not use an owner-writable or home-directory Node binary. The interactive development runtime is not copied or changed by the script; the system package may coexist with it.
+1. **Trusted system Node.js installation and validation**
+   - `scripts/broker-deploy.sh` requires a root-owned Node.js `>=22.18` executable whose entire parent path is root-owned and not group/world-writable (`ProtectHome=yes` blocks home-directory `nvm` or user-managed binaries).
+   - On AI-BOX, the interactive Node runtime (`v26.13.1`) coexists with the Ubuntu system package `/usr/bin/node` (`v22.22.1`, `22.22.1+dfsg+~cs22.19.15-1ubuntu1`).
+   - If no trusted runtime is found, `broker-deploy.sh` inspects `apt-cache policy nodejs`, displays the simulated `apt-get -s` plan, and prompts for `INSTALL-NODE` plus `sudo` authentication before installing the exact candidate via existing authenticated APT sources (no repository additions, cache updates, removals, or forced yes).
+   - Before privileged deployment, `broker-deploy.sh` runs a non-privileged preflight import check of `scripts/broker-service.mjs` using `/usr/bin/node` with `preflight` as `process.argv[1]` so `main()` is not invoked.
 
-The transient DynamicUser service reads a systemd encrypted credential, has no privileged group, denies host-key access, restricts filesystem writes, and uses an address allowlist of the fixed GitHub API hostname's resolved public IPv4 addresses and the Ubuntu resolved DNS stub (127.0.0.53). A controlled owner loopback listener must be reachable before and after the service probe while unreachable inside the service; a reachable or inconclusive negative probe stops deployment. Systemd IP filtering is address-based, not port-level or comprehensive network policy; the trusted broker restricts requests to the fixed HTTPS API origin, verifies TLS normally, rejects redirects, strips proxy/TLS override environment variables and exposes no request proxy. IP changes, lack of BPF enforcement, unsupported DNS configuration or network errors fail closed; no fallback to unrestricted networking. This does not validate untrusted-code isolation or all possible egress paths, and cannot protect against a compromised root/trusted runtime.
+2. **TPM2 and systemd credential prerequisites**
+   - Verify TPM2 availability: `systemd-analyze has-tpm2` should report `yes` (firmware, driver, system, subsystem, and `libtss2` libraries).
+   - Verify the persistent systemd host key exists at `/var/lib/systemd/credential.secret` with owner/mode `0:400` (created once via `sudo systemd-creds setup` during initial host provisioning; never print or copy this key).
+   - Run the dummy isolation gate before any real key is provisioned:
+     ```sh
+     npm run setup:broker-check
+     ```
+     Type `VERIFY` to test both `host` and `host+tpm2` profiles (`VERIFY-HOST` tests `host` only), then authenticate with `sudo`. Confirm dummy credential delivery, host-key denial, cross-service `Permission denied` while the holder is active, and `243/CREDENTIALS` startup failure on invalid ciphertext.
 
-### Developer App installation and private key
+3. **Broker deployment commands and expected confirmation prompts**
+   - To run only the root-owned deployment and dummy network-denial smoke test (stops before key provisioning and GitHub requests):
+     ```sh
+     npm run setup:broker-deploy
+     ```
+   - To run deployment, dummy smoke test, and the one-time read-only GitHub App verification:
+     ```sh
+     npm run setup:broker-live
+     ```
+   - Expected interactive prompts (in order):
+     1. `INSTALL-NODE` (only if no trusted root-owned Node.js `>=22.18` is present), followed by `sudo` password.
+     2. `DEPLOY` to approve installing `scripts/credential-broker.mjs` and `scripts/broker-service.mjs` into root-owned `/opt/project-manager-agent-broker` (removing any stale `.ts` broker files) and running the transient `DynamicUser=yes` dummy smoke test.
+     3. Encryption profile: `TPM2` (preferred, uses `host+tpm2`) or `HOST` (explicitly selected standard profile; weaker against offline theft). No silent fallback.
+     4. `sudo` authentication for root-owned installation, `systemd-creds`, and `systemd-run`.
+     5. For `--verify` (`setup:broker-live`) only: `READONLY` to confirm owner-operated read-only bootstrap.
 
-After the dummy gate passes, choose READONLY only if personally authorizing this approved one-time bootstrap. If no encrypted credential already exists, the tool pauses for the path to a local private key file. Use the GitHub organization [App settings](https://github.com/organizations/Morville-Studios/settings/apps), choose **morville-agent-developer** (App ID 6264319), verify ownership and the previously approved role permissions, and use Install App to select ONLY project-manager-agent. Review the repository selection, then generate a private key from the App settings after authenticating as the owner. Do not generate keys for the other Apps. Save the downloaded key to the AI-BOX through a trusted owner-controlled channel if the browser is on another computer. Do not send it to the architect or model, paste the PEM into a prompt, commit it or use an owner PAT.
+4. **GitHub App registration, permissions, and repository selection**
+   - Navigate in authenticated GitHub organization settings using the current GitHub UI path:
+     `Registered GitHub Apps` > `Edit` (**morville-agent-developer**, App ID `6264319`) > `Install App`
+   - Install the App on **only** `Morville-Studios/project-manager-agent` (repository ID `1499961954`); do not select all repositories.
+   - Verify the registered App permissions match the approved developer App profile:
+     - Read-only: `Actions`, `Checks`, `Issues`, `Metadata`
+     - Read and write: `Contents` (`Code`), `Pull requests`
+   - Note: Although the App registration holds approved development permissions, `setup:broker-live` requests an installation token scoped **only** to `repository_ids: [1499961954]` and `permissions: { issues: 'read' }` (with implicit `metadata: 'read'`). No write-capable token is minted.
 
-Enter only the owner-owned local file path at the terminal prompt. The setup restricts the source file to mode 0600, encrypts it via stdin with the selected explicit profile, and stores it in the dedicated root-only /etc/credstore.encrypted/project-manager-agent directory, with no overwrite of an existing profile credential. It never prints the key. The source file remains on disk: after successful encrypted verification, remove the plaintext download if no separately approved protected backup is required, and check browser download locations, sync and backup exposure. Ordinary removal is not guaranteed secure erasure on SSDs. If a key is exposed or lost, revoke it in GitHub App settings and provision a replacement through a reviewed rotation procedure; do not silently fall back to another profile. Root-controlled recovery/rotation still needs a tested procedure.
+5. **Private key generation, local file provisioning, and encrypted storage**
+   - In the App settings page, open `Credentials` > `Key pairs` (not `Client secrets`) and generate a private key.
+   - Save the downloaded `.pem` file on AI-BOX via a trusted owner-controlled channel. Never paste the PEM into chat, prompts, logs, or repository files.
+   - When `setup:broker-live` finds no existing encrypted credential at `/etc/credstore.encrypted/project-manager-agent/developer-app-tpm2.cred` (or `developer-app-host.cred`), it prompts for the local file path:
+     - Verifies the path is an owner-owned regular file (not a symlink) between 1 and 16384 bytes, and sets mode `0600`.
+     - Encrypts the key via `stdin` using `systemd-creds encrypt --with-key=<profile> --name=developer-app-key` into a temporary root-only directory under `/etc/credstore.encrypted/project-manager-agent` and hard-links it to the target `.cred` path (`0:600`, no overwrite of an existing credential).
 
-The broker obtains a read-only installation token scoped to the single repository ID and Issues read (implicit Metadata read); verifies scope, reads issue #24 and revokes the token. It reports only the sanitized receipt (App ID, installation ID, repository ID, issue number, tokenRevoked). Failure stops; reconcile existing encrypted credential and key state before retrying. The App registration itself has broader approved development permissions; the live check does not issue a write-capable token or verify permission broker controls for publication. The owner retains responsibility for installation selection and independent authorization. No autonomous execution is authorized.
+6. **Read-only authentication, token revocation, and verified output (issue #31)**
+   - The transient `DynamicUser=yes` service resolves `api.github.com` public IPv4 addresses immediately before startup, restricts network egress to those IPv4 addresses plus `127.0.0.53/32`, verifies an unrelated loopback port is denied (`EACCES`/`EPERM`), mints a read-only installation token, verifies token expiry, exact permissions, and single-repository inventory, reads public issue `#24`, and revokes the token (`DELETE /installation/token`).
+   - Owner-verified AI-BOX output recorded in issue `#31` (after PR `#35`):
+     - Runtime: system Node `v22.22.1` (`/usr/bin/node`), `TPM2` (`host+tpm2`) profile.
+     - Dummy smoke test: `PASS` (service identity, dummy credential delivery, host-key denial, unrelated loopback denial).
+     - Live read-only receipt: `appId: 6264319`, `installationId: 194305360`, `repoId: 1499961954`, `issue: 24`, `tokenRevoked: true`; service exit `0`.
+     - No write token, autonomous service, or worker credential was issued.
 
-Tests: 18 automated tests pass in development, including a positive-reachability negative probe regression fixture; deployment shell syntax checked. Actual service identity, BPF network denial, encryption, GitHub authentication and revocation must be verified on the AI-BOX. Do not report success until the real sanitized receipt is obtained.
+7. **Plaintext private key cleanup**
+   - After `setup:broker-live` prints `PASS` with `tokenRevoked: true`, remove the downloaded plaintext `.pem` file from AI-BOX (and any browser download, sync, or temporary transfer location) unless a separately approved offline backup policy applies.
+   - Note: Plaintext removal was not independently verified in the `#31` run, and `rm` does not guarantee secure erasure on SSDs; see [credential-rotation.md](security/credential-rotation.md).
 
-### Runtime dependency observation
+### 2. Troubleshooting guide
 
-Owner-provided first live invocation stopped before deployment because no root-owned Node.js >=22.18 runtime was detected. The existing interactive runtime did not satisfy the protected path check. The corrected setup offers an explicitly approved, exact-version APT installation after displaying the package origin and simulation. The reference Ubuntu 26.04 package is available in universe ([Ubuntu package information](https://packages.ubuntu.com/resolute/nodejs)); the actual configured candidate must pass local checks. No arbitrary binary copied or ProtectHome relaxed. This installation is optional, preserves the separate broker runtime trust boundary, and remains owner-authorized.
+Observed failures from AI-BOX bootstrap (`#31`) are separated below from anticipated scenarios.
 
-### TypeScript runtime compatibility observation
+#### Observed failures (AI-BOX, issue #31)
 
-The owner-provided deployment output confirmed Ubuntu system Node v22.22.1 at /usr/bin/node, but the transient service failed with ERR_UNKNOWN_FILE_EXTENSION for the TypeScript entrypoint. No real credential was provisioned. Testing PR #34 on AI-BOX showed that `/usr/bin/node` (Ubuntu 26.04 package `22.22.1+dfsg+~cs22.19.15-1ubuntu1`) is compiled with `node_use_amaro: false` (`process.features.typescript: false`), so explicit `--experimental-strip-types` also fails with `ERR_NO_TYPESCRIPT: Node.js is not compiled with TypeScript support`.
+1. **Missing trusted system Node runtime (`PR #33`)**
+   - **Symptoms**: `broker-deploy.sh` stops before deployment with `No root-owned Node.js >=22.18 runtime found.` even though `node -v` works in the owner's shell.
+   - **Root cause**: The interactive Node binary (`nvm` under `$HOME`) fails `trusted_path()` and `ProtectHome=yes` isolation inside the root-owned `systemd-run` sandbox.
+   - **Diagnostic steps**: Run `which node` and `ls -l /usr/bin/node`; check `apt-cache policy nodejs`.
+   - **Resolution**: Approve `INSTALL-NODE` when prompted by `broker-deploy.sh` (or install the reviewed Ubuntu `nodejs >=22.18` package via APT). Do not copy user-owned binaries or relax `ProtectHome=yes`.
+   - **Expected result**: `/usr/bin/node` (`v22.22.1` or newer) passes `trusted_path()` and version checks while coexisting with the interactive Node installation.
 
-Rather than introducing a build step, external compiler dependency, or weakening `ProtectHome` by substituting a user-managed Node binary, the two root-owned broker runtime modules (`scripts/credential-broker.mjs` and `scripts/broker-service.mjs`) now use native ES module JavaScript. `scripts/broker-deploy.sh` still performs a preflight module import check with `/usr/bin/node` before privileged deployment and removes any stale `.ts` broker files from `/opt/project-manager-agent-broker`. Actual privileged deployment, systemd sandbox execution, and live GitHub verification remain owner-operated gates on merged `main`.
+2. **`ERR_UNKNOWN_FILE_EXTENSION` on system Node (`PR #32`)**
+   - **Symptoms**: Deployment passes preflight version checks with `/usr/bin/node` (`v22.22.1`), but the transient service fails with `ERR_UNKNOWN_FILE_EXTENSION` when executing `broker-service.ts`.
+   - **Root cause**: Node v22.22.1 requires explicit flags or native JS for TypeScript execution depending on build configuration; a version number `>=22.18` alone does not guarantee `.ts` execution.
+   - **Diagnostic steps**: Check `/usr/bin/node --version` and test module loading directly with `/usr/bin/node`.
+   - **Resolution**: Resolved permanently in PR `#35` by converting the two broker runtime modules to native ESM (`.mjs`).
+   - **Expected result**: `/usr/bin/node` loads `.mjs` modules natively without TypeScript flags.
+
+3. **`ERR_NO_TYPESCRIPT` on Ubuntu's Node distribution (`PR #34`)**
+   - **Symptoms**: Passing `--experimental-strip-types` to `/usr/bin/node` (`v22.22.1`) fails with `Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support`.
+   - **Root cause**: Ubuntu 26.04's packaged `nodejs` (`22.22.1+dfsg+~cs22.19.15-1ubuntu1`) is compiled with `node_use_amaro: false` (`process.features.typescript: false`).
+   - **Diagnostic steps**: Run `/usr/bin/node -p 'JSON.stringify({features: process.features, amaro: process.config?.variables?.node_use_amaro})'`.
+   - **Resolution**: Ship `scripts/credential-broker.mjs` and `scripts/broker-service.mjs` as native ES module JavaScript with zero build step or external compiler dependencies (`PR #35`).
+   - **Expected result**: `env -i PATH=/usr/bin:/bin /usr/bin/node` imports and executes `broker-service.mjs` cleanly.
+
+4. **Preflight entrypoint execution bug (`PR #35`)**
+   - **Symptoms**: Running `node --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[1]).href)' scripts/broker-service.mjs` exits `1` with `Broker service stopped: Identity, credential, network or runtime validation failed.`
+   - **Root cause**: Passing the module path as `process.argv[1]` to `node -e` satisfies `import.meta.url === pathToFileURL(process.argv[1]).href`, causing `main()` to run during preflight without `CREDENTIALS_DIRECTORY`.
+   - **Diagnostic steps**: Inspect `process.argv` inside `node -e '...' <arg>` when testing module imports.
+   - **Resolution**: Pass a `preflight` placeholder as `process.argv[1]` and import `process.argv[2]` (`broker-deploy.sh` in `PR #35`).
+   - **Expected result**: Preflight import exits `0` with no output, verifying syntax and module resolution without running `main()`.
+
+5. **Unencrypted host-key warning (`SEC-003` / `#20` / `#31`)**
+   - **Symptoms**: `systemd-creds encrypt` prints a warning that `/var/lib/systemd/credential.secret` is stored on unencrypted media.
+   - **Root cause**: The AI-BOX root/var filesystem storing `/var/lib/systemd/credential.secret` is not full-disk encrypted.
+   - **Diagnostic steps**: Inspect storage encryption configuration and confirm `TPM2` (`host+tpm2`) is used rather than `HOST`-only encryption.
+   - **Resolution**: Always select `TPM2` (`host+tpm2`) on AI-BOX so ciphertext requires both the host key and the local TPM2 chip; track disk encryption as a separate host-hardening item.
+   - **Expected result**: `host+tpm2` credentials remain protected against offline theft of disk files alone; the warning remains an expected host observation until disk encryption is adopted.
+
+#### Anticipated troubleshooting scenarios (not yet observed on AI-BOX)
+
+6. **TPM2 availability and encryption failures**
+   - **Symptoms**: `broker-deploy.sh` fails with `TPM2 not available; no downgrade.` or `systemd-run` fails with `243/CREDENTIALS` on an existing `.cred` file.
+   - **Root cause**: Missing/disabled TPM2 device (`/dev/tpmrm0`), firmware/PCR policy change, TPM reset/replacement, or corrupted ciphertext.
+   - **Diagnostic steps**: Run `systemd-analyze has-tpm2`, `ls -l /dev/tpm*`, and `sudo systemd-creds decrypt --refuse-null --name=developer-app-key /etc/credstore.encrypted/project-manager-agent/developer-app-tpm2.cred >/dev/null` (without printing plaintext).
+   - **Resolution**: Do **not** silently fall back to `HOST`. Restore TPM2 availability or follow the recovery procedure in [credential-rotation.md](security/credential-rotation.md) to revoke and re-provision the App key.
+   - **Expected result**: Either `systemd-analyze has-tpm2` reports `yes` and `243/CREDENTIALS` clears, or the old key is revoked and replaced cleanly.
+
+7. **Incorrect GitHub App permissions or repository selection**
+   - **Symptoms**: `setup:broker-live` fails with `Unexpected, suspended, or unrestricted App installation.`, `Installation token permission scope is not read-only and exact.`, `Installation token repository scope is not exact.`, or `GitHub broker request failed with HTTP 403`/`404`.
+   - **Root cause**: App is installed on all repositories (`repository_selection !== 'selected'`), suspended, missing `project-manager-agent`, or missing `Issues: read` permission.
+   - **Diagnostic steps**: Review `Registered GitHub Apps > Edit > Install App` for `morville-agent-developer` (`6264319`) on `Morville-Studios`.
+   - **Resolution**: Restrict installation to **only** `Morville-Studios/project-manager-agent` and confirm approved permissions, then re-run `npm run setup:broker-live`.
+   - **Expected result**: `setup:broker-live` mints an exact read-only token, reads issue `#24`, and revokes the token.
+
+8. **Expired or revoked private keys**
+   - **Symptoms**: `setup:broker-live` fails with `GitHub broker request failed with HTTP 401.` or `Developer App signing key could not be loaded.` / `must be RSA with at least 2048 bits.`
+   - **Root cause**: The provisioned private key was revoked in GitHub App settings, truncated/corrupted during transfer, or is not an RSA `>=2048`-bit PEM key.
+   - **Diagnostic steps**: Check `Registered GitHub Apps > Edit > Credentials > Key pairs` to confirm an active key exists, and check local `.cred` file permissions (`0:600`).
+   - **Resolution**: Follow [credential-rotation.md](security/credential-rotation.md) to generate a new key pair and replace the encrypted credential safely.
+   - **Expected result**: New key authenticates `/app` and `/installation` with HTTP `200`/`201`.
+
+9. **Network and token revocation failures**
+   - **Symptoms**: `GitHub API IPv4 resolution failed`, `Network denial probe inconclusive.`, `Forbidden loopback connection succeeded.`, `GitHub broker request failed`, or `Installation token revocation failed; treat token as live until expiry and escalate.`
+   - **Root cause**: `api.github.com` DNS resolution changed or failed, `systemd-resolved` stub `127.0.0.53` unavailable, missing cgroup BPF `IPAddressDeny` enforcement, or transient network drop after minting and before `DELETE /installation/token`.
+   - **Diagnostic steps**: Run `getent ahostsv4 api.github.com` and verify `systemd-resolved` and kernel BPF support; if revocation failed, treat the short-lived token (max 1 hour) as live.
+   - **Resolution**: Fix DNS/BPF prerequisites before retrying; if revocation failed, wait for token expiry (<=65 minutes) or suspend/revoke the App installation in GitHub settings if unauthorized activity is suspected.
+   - **Expected result**: `probeDenied` passes inside the sandbox and `tokenRevoked: true` is reported.
+
+10. **Existing encrypted credential conflicts**
+    - **Symptoms**: `setup:broker-live` skips the key-file prompt and immediately runs `--verify-read-only` against the existing `/etc/credstore.encrypted/project-manager-agent/developer-app-tpm2.cred` (or `-host.cred`), failing if that stored credential is stale or revoked.
+    - **Root cause**: `broker-deploy.sh` intentionally refuses to overwrite an existing `.cred` file (`if ! sudo -n test -f "$credential"`).
+    - **Diagnostic steps**: Check `sudo ls -la /etc/credstore.encrypted/project-manager-agent/`.
+    - **Resolution**: Do not bypass the no-overwrite guard arbitrarily. Follow the staged replacement procedure in [credential-rotation.md](security/credential-rotation.md).
+    - **Expected result**: Replacement credential is verified before retiring the working credential (routine) or after immediate revocation (emergency).
