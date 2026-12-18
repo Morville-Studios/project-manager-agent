@@ -59,10 +59,9 @@ if ! find_trusted_node; then
   sudo -n /usr/bin/apt-get "${apt_options[@]}" install "nodejs=$version" || fail 'System Node installation failed; review APT status.'
   find_trusted_node || fail 'Installed runtime still does not meet trusted path/version requirements.'
 fi
-# Distribution builds may disable default TypeScript stripping. Test explicit support.
-node_flags=(--experimental-strip-types)
-env -i PATH=/usr/bin:/bin "$node" "${node_flags[@]}" --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[1]).href)' "$scriptdir/broker-service.ts" ||
-  fail 'Trusted Node runtime cannot execute TypeScript with explicit stripping; no credentials provisioned.'
+# Distribution Node builds may disable TypeScript support; broker modules use native ESM (.mjs).
+env -i PATH=/usr/bin:/bin "$node" --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[2]).href)' preflight "$scriptdir/broker-service.mjs" ||
+  fail 'Trusted Node runtime cannot import native ESM broker module; no credentials provisioned.'
 printf 'Trusted broker Node runtime: %s (%s)\n' "$node" "$(env -i PATH=/usr/bin:/bin "$node" --version)"
 printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
   'No worker credentials, background service or write token will be created.'
@@ -83,9 +82,13 @@ dest=/opt/project-manager-agent-broker
 [[ ! -L "$dest" ]] || fail 'Deployment path is a symlink.'
 sudo -n install -d -o root -g root -m 0755 "$dest"
 trusted_path "$dest" || fail 'Deployment directory is not root-owned and protected.'
-for file in credential-broker.ts broker-service.ts; do
+for file in credential-broker.mjs broker-service.mjs; do
   [[ ! -L "$dest/$file" ]] || fail 'Existing deployment file is a symlink.'
   sudo -n install -o root -g root -m 0644 "$scriptdir/$file" "$dest/$file"
+done
+for stale in credential-broker.ts broker-service.ts; do
+  [[ ! -L "$dest/$stale" ]] || fail 'Existing stale deployment file is a symlink.'
+  sudo -n rm -f -- "$dest/$stale"
 done
 # Only fixed GitHub API addresses and the Ubuntu resolved DNS stub may be reached.
 # Resolve on the trusted host immediately before startup; a DNS/IP change fails closed.
@@ -134,7 +137,7 @@ printf '%s' 'AI-BOX-BROKER-DEPLOYMENT-DUMMY' | sudo -n systemd-creds encrypt --w
 run_broker() {
   local unit="$1" encrypted="$2"; shift 2
   sudo -n systemd-run --unit="$unit" --wait --pipe --collect "${sandbox[@]}" \
-    -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "${node_flags[@]}" "$dest/broker-service.ts" "$@"
+    -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "$dest/broker-service.mjs" "$@"
 }
 run_broker "ai-box-broker-deploy-$suffix" "$tmp/dummy.cred" --self-test "$port"
 positive_probe || fail 'Loopback listener became unavailable; denial proof inconclusive.'
