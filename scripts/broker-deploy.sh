@@ -59,6 +59,10 @@ if ! find_trusted_node; then
   sudo -n /usr/bin/apt-get "${apt_options[@]}" install "nodejs=$version" || fail 'System Node installation failed; review APT status.'
   find_trusted_node || fail 'Installed runtime still does not meet trusted path/version requirements.'
 fi
+# Distribution builds may disable default TypeScript stripping. Test explicit support.
+node_flags=(--experimental-strip-types)
+env -i PATH=/usr/bin:/bin "$node" "${node_flags[@]}" --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[1]).href)' "$scriptdir/broker-service.ts" ||
+  fail 'Trusted Node runtime cannot execute TypeScript with explicit stripping; no credentials provisioned.'
 printf 'Trusted broker Node runtime: %s (%s)\n' "$node" "$(env -i PATH=/usr/bin:/bin "$node" --version)"
 printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
   'No worker credentials, background service or write token will be created.'
@@ -130,7 +134,7 @@ printf '%s' 'AI-BOX-BROKER-DEPLOYMENT-DUMMY' | sudo -n systemd-creds encrypt --w
 run_broker() {
   local unit="$1" encrypted="$2"; shift 2
   sudo -n systemd-run --unit="$unit" --wait --pipe --collect "${sandbox[@]}" \
-    -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "$dest/broker-service.ts" "$@"
+    -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "${node_flags[@]}" "$dest/broker-service.ts" "$@"
 }
 run_broker "ai-box-broker-deploy-$suffix" "$tmp/dummy.cred" --self-test "$port"
 positive_probe || fail 'Loopback listener became unavailable; denial proof inconclusive.'
