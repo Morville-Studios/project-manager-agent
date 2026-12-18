@@ -14,7 +14,9 @@ const maxIssueBodyLength = 8000;
 const defaultPerPage = 50;
 const maxCommentPages = 2;
 const defaultCooldownMs = 30_000;
+const minTokenExpiryWaitMs = 65 * 60 * 1000;
 const idempotencyPattern = /^[A-Za-z0-9_.:-]{8,128}$/;
+const validClearanceReasons = new Set(['token_expired_65m', 'app_key_rotated', 'installation_suspended']);
 
 export const liveCommentGateConfig = Object.freeze({
   issueNumber: 43,
@@ -45,7 +47,7 @@ function verifyBotIdentity(user) {
   );
 }
 
-function validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, requireState = false) {
+function validateTrustedPolicyAndRequest(trustedPolicy, workerRequest) {
   if (!trustedPolicy || typeof trustedPolicy !== 'object') deny('Trusted service policy is required.');
   if (!workerRequest || typeof workerRequest !== 'object') deny('Communication request must be an object.');
 
@@ -64,7 +66,6 @@ function validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, requireSt
   if (!pinnedIssues.includes(issueNumber))
     deny('Issue or PR is not in the trusted pinned allowlist.');
 
-  // Worker-supplied role/assignment fields cannot grant authority and must not contradict trusted policy.
   if (workerRequest.callerRole !== undefined && workerRequest.callerRole !== callerRole)
     deny('Worker callerRole contradicts trusted policy.');
   if (workerRequest.assignedAgent !== undefined && workerRequest.assignedAgent !== expectedAssignedAgent)
@@ -76,7 +77,7 @@ function validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, requireSt
   const resolvedCooldown = cooldownMs === undefined ? defaultCooldownMs : cooldownMs;
   if (!Number.isSafeInteger(resolvedCooldown) || resolvedCooldown < 0) deny('Invalid trusted cooldownMs.');
 
-  if (requireState && (typeof stateFile !== 'string' || !stateFile.length))
+  if (typeof stateFile !== 'string' || !stateFile.length)
     deny('Trusted stateFile path is required.');
 
   return { role: callerRole, issueNumber, stateFile, cooldownMs: resolvedCooldown, now: resolvedNow };
@@ -114,7 +115,13 @@ function boundText(value, maxLen) {
 }
 
 function emptyState() {
-  return { claims: {}, lastPostedAtByIssue: {}, lastReservedAtByIssue: {}, revocationEscalation: null };
+  return {
+    claims: {},
+    lastPostedAtByIssue: {},
+    lastReservedAtByIssue: {},
+    activeTokenLease: null,
+    revocationEscalation: null
+  };
 }
 
 function normalizeState(parsed) {
@@ -124,6 +131,7 @@ function normalizeState(parsed) {
     claims: parsed.claims,
     lastPostedAtByIssue: parsed.lastPostedAtByIssue,
     lastReservedAtByIssue: parsed.lastReservedAtByIssue ?? {},
+    activeTokenLease: parsed.activeTokenLease ?? null,
     revocationEscalation: parsed.revocationEscalation ?? null
   };
 }
@@ -195,62 +203,90 @@ function withStateLock(stateFile, fn, now = Date.now()) {
   }
 }
 
-function recordRevocationEscalation(stateFile, operation, issueNumber, now) {
-  if (!stateFile) return;
-  try {
-    withStateLock(stateFile, (state, save) => {
-      state.revocationEscalation = { active: true, detectedAt: now, operation, issueNumber };
-      save(state);
-    }, now);
-  } catch {
-    // Preserve original revocation escalation error if state lock is unavailable.
-  }
+function assertNoActiveEscalationOrLease(state) {
+  if (state.revocationEscalation?.active)
+    deny('Active token revocation escalation in persistent state; owner clearance required.');
+  if (state.activeTokenLease)
+    deny('Active or unrevoked token lease exists in persistent state; owner recovery required.');
 }
 
-/**
- * Explicit owner-operated recovery to clear a persisted revocation escalation after token expiry (>65m)
- * or key rotation/suspension.
- *
- * @param {string} stateFile
- * @param {{ ownerCleared: boolean, now?: number }} opts
- */
-export function clearRevocationEscalation(stateFile, opts) {
-  if (!opts || opts.ownerCleared !== true) deny('Explicit ownerCleared=true confirmation is required.');
-  const now = opts.now ?? Date.now();
-  return withStateLock(stateFile, (state, save) => {
-    const hadEscalation = Boolean(state.revocationEscalation?.active);
-    state.revocationEscalation = null;
+function finalizeTokenRevocation(stateFile, expectedLeaseOp, now) {
+  withStateLock(stateFile, (state, save) => {
+    if (state.activeTokenLease && state.activeTokenLease.operation === expectedLeaseOp) {
+      state.activeTokenLease = null;
+      save(state);
+    }
+  }, now);
+}
+
+function persistRevocationEscalation(stateFile, operation, issueNumber, now) {
+  withStateLock(stateFile, (state, save) => {
+    state.revocationEscalation = { active: true, detectedAt: now, operation, issueNumber };
+    state.activeTokenLease = null;
     save(state);
-    return { cleared: hadEscalation };
   }, now);
 }
 
 /**
- * Explicit crash-recovery helper: clears stale lock/tmp artifacts older than staleLockMs
- * and transitions leftover in-flight 'claimed' entries to 'uncertain' so they can be reconciled.
+ * Owner-operated recovery to clear a persisted revocation escalation or unrevoked token lease.
+ * Must only be called from an exclusive owner-operated recovery gate (never by AI workers).
+ * If reason is 'token_expired_65m', enforces that at least 65 minutes have elapsed since detection.
  *
  * @param {string} stateFile
- * @param {{ now?: number, staleLockMs?: number }} [opts]
+ * @param {{ ownerConfirmed: boolean, reason: 'token_expired_65m' | 'app_key_rotated' | 'installation_suspended', confirmedAt?: number }} attestation
  */
-export function recoverStateAfterCrash(stateFile, opts = {}) {
+export function clearRevocationEscalation(stateFile, attestation) {
+  if (!attestation || attestation.ownerConfirmed !== true || !validClearanceReasons.has(attestation.reason))
+    deny('Explicit ownerConfirmed=true and valid recovery reason are required.');
+  const confirmedAt = attestation.confirmedAt ?? Date.now();
+  if (!Number.isSafeInteger(confirmedAt) || confirmedAt <= 0) deny('Invalid confirmedAt timestamp.');
+
+  return withStateLock(stateFile, (state, save) => {
+    const detectedAt = state.revocationEscalation?.detectedAt ?? state.activeTokenLease?.startedAt ?? 0;
+    if (attestation.reason === 'token_expired_65m' && detectedAt > 0 && confirmedAt - detectedAt < minTokenExpiryWaitMs)
+      deny('Cannot clear escalation under token_expired_65m before 65 minutes have elapsed.');
+    const hadEscalation = Boolean(state.revocationEscalation?.active || state.activeTokenLease);
+    state.revocationEscalation = null;
+    state.activeTokenLease = null;
+    save(state);
+    return { cleared: hadEscalation, reason: attestation.reason };
+  }, confirmedAt);
+}
+
+/**
+ * Exclusive owner-operated crash-recovery helper (must not run concurrently with any active broker unit).
+ * Never steals locks based on age alone; requires explicit ownerConfirmed=true and verifies lock PID is dead (ESRCH)
+ * if forceClearLock is requested. Transitions leftover 'claimed' entries to 'uncertain' and escalates any
+ * activeTokenLease that was not confirmed revoked.
+ *
+ * @param {string} stateFile
+ * @param {{ ownerConfirmed: boolean, forceClearDeadLock?: boolean, now?: number }} opts
+ */
+export function recoverStateAfterCrash(stateFile, opts) {
+  if (!opts || opts.ownerConfirmed !== true)
+    deny('Crash recovery requires exclusive ownerConfirmed=true gate.');
   const now = opts.now ?? Date.now();
-  const staleLockMs = opts.staleLockMs ?? 120_000;
-  if (!Number.isSafeInteger(staleLockMs) || staleLockMs < 0) deny('Invalid staleLockMs.');
   assertProtectedStatePaths(stateFile);
 
   const lockFile = stateFile + '.lock';
-  let removedStaleLock = false;
+  let removedDeadLock = false;
   try {
     const lockInfo = lstatSync(lockFile);
     if (!lockInfo.isFile()) deny('Lock path is not a regular file.');
-    let startedAt = lockInfo.mtimeMs;
+    if (!opts.forceClearDeadLock)
+      deny('State lock present; confirm no broker unit is active and pass forceClearDeadLock=true.');
+    let pid = null;
     try {
       const parsed = JSON.parse(readFileSync(lockFile, 'utf8'));
-      if (Number.isFinite(parsed?.startedAt)) startedAt = parsed.startedAt;
-    } catch { /* use mtimeMs */ }
-    if (now - startedAt < staleLockMs) deny('Active lock is not stale; aborting crash recovery.');
+      if (Number.isSafeInteger(parsed?.pid) && parsed.pid > 0) pid = parsed.pid;
+    } catch { /* unreadable lock */ }
+    if (pid !== null) {
+      let alive = true;
+      try { process.kill(pid, 0); } catch (e) { if (e?.code === 'ESRCH') alive = false; }
+      if (alive) deny('Lock owner process is still alive; aborting crash recovery.');
+    }
     unlinkSync(lockFile);
-    removedStaleLock = true;
+    removedDeadLock = true;
   } catch (error) {
     if (error instanceof BrokerError) throw error;
     if (error?.code !== 'ENOENT') deny('Failed to inspect lock file during crash recovery.');
@@ -267,39 +303,48 @@ export function recoverStateAfterCrash(stateFile, opts = {}) {
     }
     let transitionedClaims = 0;
     for (const claim of Object.values(state.claims)) {
-      if (claim && claim.status === 'claimed' && now - (claim.updatedAt ?? claim.createdAt ?? 0) >= staleLockMs) {
+      if (claim && claim.status === 'claimed') {
         claim.status = 'uncertain';
         claim.updatedAt = now;
         transitionedClaims++;
       }
     }
+    let escalatedLease = false;
+    if (state.activeTokenLease) {
+      state.revocationEscalation = {
+        active: true,
+        detectedAt: state.activeTokenLease.startedAt ?? now,
+        operation: state.activeTokenLease.operation,
+        issueNumber: state.activeTokenLease.issueNumber
+      };
+      state.activeTokenLease = null;
+      escalatedLease = true;
+    }
     save(state);
-    return { removedStaleLock, removedTmpFiles, transitionedClaims };
+    return { removedDeadLock, removedTmpFiles, transitionedClaims, escalatedLease };
   }, now);
 }
 
 /**
  * Reads bounded issue/PR metadata and conversation comments for a trusted pinned/assigned item.
- * Mints a read-only token ({ issues: 'read' }), enforces bounded pagination, frames output as untrusted data,
- * and revokes the token before returning.
+ * Persists a fail-closed token lifecycle lease BEFORE minting and clears it only after verified revocation.
  *
  * @param {string | Buffer} key
- * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile?: string, now?: number }} trustedPolicy
+ * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile: string, now?: number }} trustedPolicy
  * @param {{ issueNumber: number, maxPages?: number, callerRole?: string, assignedAgent?: string }} workerRequest
  * @param {import('./credential-broker.mjs').BrokerRequest} [request]
  */
 export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, request = githubRequest) {
-  const { issueNumber, stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, false);
+  const { issueNumber, stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest);
   const pagesLimit = workerRequest.maxPages === undefined ? maxCommentPages : workerRequest.maxPages;
   if (!Number.isSafeInteger(pagesLimit) || pagesLimit < 1 || pagesLimit > maxCommentPages)
     deny('Invalid maxPages bound.');
 
-  if (stateFile) {
-    withStateLock(stateFile, state => {
-      if (state.revocationEscalation?.active)
-        deny('Active token revocation escalation in persistent state; owner clearance required.');
-    }, now);
-  }
+  withStateLock(stateFile, (state, save) => {
+    assertNoActiveEscalationOrLease(state);
+    state.activeTokenLease = { operation: 'read_discussion', issueNumber, startedAt: now };
+    save(state);
+  }, now);
 
   let token;
   let result;
@@ -349,12 +394,16 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
     failure = error instanceof BrokerError ? error : new BrokerError('Communication read failed; inspect trusted service status.');
   } finally {
     if (token) {
-      try { await revokeToken(token, request); }
-      catch {
-        recordRevocationEscalation(stateFile, 'read_discussion', issueNumber, now);
+      let revoked = false;
+      try {
+        await revokeToken(token, request);
+        revoked = true;
+      } catch {
+        persistRevocationEscalation(stateFile, 'read_discussion', issueNumber, now);
         failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.');
       }
       token = undefined;
+      if (revoked) finalizeTokenRevocation(stateFile, 'read_discussion', now);
     }
   }
   if (failure) throw failure;
@@ -364,8 +413,7 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
 
 /**
  * Posts one attributable conversation comment on a trusted pinned/assigned issue or PR.
- * Reuses existing Developer App Pull requests: Write ceiling (never requests Issues: Write or Contents: Write).
- * Serializes per-issue concurrent claim reservation & durable idempotency claim BEFORE posting.
+ * Persists fail-closed token lifecycle lease and claim BEFORE minting; clears lease only after verified revocation.
  *
  * @param {string | Buffer} key
  * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile: string, cooldownMs?: number, now?: number }} trustedPolicy
@@ -373,15 +421,14 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
  * @param {import('./credential-broker.mjs').BrokerRequest} [request]
  */
 export async function postAssignedComment(key, trustedPolicy, workerRequest, request = githubRequest) {
-  const { role, issueNumber, stateFile, cooldownMs, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, true);
+  const { role, issueNumber, stateFile, cooldownMs, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest);
   const cleanBody = validateCommentBody(workerRequest.body);
   const idempotencyKey = validateIdempotencyKey(workerRequest.idempotencyKey);
   const formattedPayload = formatCommentPayload(role, cleanBody, idempotencyKey);
   const payloadHash = sha256Hex(formattedPayload);
 
   const preflight = withStateLock(stateFile, (state, save) => {
-    if (state.revocationEscalation?.active)
-      deny('Active token revocation escalation in persistent state; owner clearance required.');
+    assertNoActiveEscalationOrLease(state);
 
     const existing = state.claims[idempotencyKey];
     if (existing) {
@@ -393,7 +440,6 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
       deny('Comment idempotency key is in ' + existing.status + ' state; reconcile before retrying.');
     }
 
-    // Per-issue concurrent claim reservation: block new keys while another claim on this issue is in-flight or uncertain.
     for (const [otherKey, claim] of Object.entries(state.claims)) {
       if (claim && claim.issueNumber === issueNumber && (claim.status === 'claimed' || claim.status === 'uncertain')) {
         deny('An in-flight or uncertain comment claim (' + otherKey + ') already exists for issue #' + issueNumber + '.');
@@ -408,6 +454,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
 
     state.claims[idempotencyKey] = { status: 'claimed', issueNumber, role, payloadHash, createdAt: now, updatedAt: now };
     state.lastReservedAtByIssue[String(issueNumber)] = now;
+    state.activeTokenLease = { operation: 'post_comment', issueNumber, idempotencyKey, startedAt: now };
     save(state);
     return { replay: false };
   }, now);
@@ -443,7 +490,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
     postAttempted = true;
     const created = await request('POST', '/repos/' + repo + '/issues/' + issueNumber + '/comments', token, { body: formattedPayload });
     if (!Number.isSafeInteger(created?.id) || created.id <= 0) deny('Unexpected comment creation response.');
-    if (created.user !== undefined && !verifyBotIdentity(created.user))
+    if (!verifyBotIdentity(created.user))
       deny('Created comment attribution did not match immutable developer bot identity.');
     postConfirmed = true;
 
@@ -488,12 +535,16 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
     failure = error instanceof BrokerError ? error : new BrokerError('Comment publication failed; reconcile uncertain state.');
   } finally {
     if (token) {
-      try { await revokeToken(token, request); }
-      catch {
-        recordRevocationEscalation(stateFile, 'post_comment', issueNumber, now);
+      let revoked = false;
+      try {
+        await revokeToken(token, request);
+        revoked = true;
+      } catch {
+        persistRevocationEscalation(stateFile, 'post_comment', issueNumber, now);
         failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.');
       }
       token = undefined;
+      if (revoked) finalizeTokenRevocation(stateFile, 'post_comment', now);
     }
   }
   if (failure) throw failure;
@@ -503,9 +554,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
 
 /**
  * Reconciles an uncertain idempotency claim using a read-only token ({ issues: 'read' }).
- * Requires claim status === 'uncertain' (never reconciles in-flight 'claimed' entries).
- * Verifies immutable bot numeric ID (370236166), login, type, and exact payloadHash.
- * Absence from bounded pages is inconclusive: retains 'uncertain' state rather than deleting the claim.
+ * Persists fail-closed token lifecycle lease BEFORE minting and clears it only after verified revocation.
  *
  * @param {string | Buffer} key
  * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile: string, now?: number }} trustedPolicy
@@ -513,16 +562,17 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
  * @param {import('./credential-broker.mjs').BrokerRequest} [request]
  */
 export async function reconcileUncertainComment(key, trustedPolicy, workerRequest, request = githubRequest) {
-  const { issueNumber, stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, true);
+  const { issueNumber, stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest);
   const idempotencyKey = validateIdempotencyKey(workerRequest.idempotencyKey);
 
-  const claimSnapshot = withStateLock(stateFile, state => {
-    if (state.revocationEscalation?.active)
-      deny('Active token revocation escalation in persistent state; owner clearance required.');
+  const claimSnapshot = withStateLock(stateFile, (state, save) => {
+    assertNoActiveEscalationOrLease(state);
     const existing = state.claims[idempotencyKey];
     if (!existing || existing.issueNumber !== issueNumber) deny('No matching idempotency claim to reconcile.');
     if (existing.status !== 'uncertain')
       deny('Only uncertain claims can be reconciled (current status: ' + existing.status + ').');
+    state.activeTokenLease = { operation: 'reconcile_comment', issueNumber, idempotencyKey, startedAt: now };
+    save(state);
     return { payloadHash: existing.payloadHash };
   }, now);
 
@@ -557,7 +607,6 @@ export async function reconcileUncertainComment(key, trustedPolicy, workerReques
         save(state);
         return { reconciledStatus: 'posted', commentId: match.id, botUserId, idempotencyKey, tokenRevoked: true };
       }
-      // Absence is inconclusive due to pagination/eventual consistency; retain uncertain claim.
       current.updatedAt = now;
       save(state);
       return { reconciledStatus: 'inconclusive', commentId: null, botUserId, idempotencyKey, tokenRevoked: true };
@@ -566,12 +615,16 @@ export async function reconcileUncertainComment(key, trustedPolicy, workerReques
     failure = error instanceof BrokerError ? error : new BrokerError('Comment reconciliation failed; inspect trusted service status.');
   } finally {
     if (token) {
-      try { await revokeToken(token, request); }
-      catch {
-        recordRevocationEscalation(stateFile, 'reconcile_comment', issueNumber, now);
+      let revoked = false;
+      try {
+        await revokeToken(token, request);
+        revoked = true;
+      } catch {
+        persistRevocationEscalation(stateFile, 'reconcile_comment', issueNumber, now);
         failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.');
       }
       token = undefined;
+      if (revoked) finalizeTokenRevocation(stateFile, 'reconcile_comment', now);
     }
   }
   if (failure) throw failure;

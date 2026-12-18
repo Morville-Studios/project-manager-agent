@@ -117,6 +117,7 @@ cleanup() {
   if [[ -n "$listener" ]]; then kill "$listener" 2>/dev/null || true; wait "$listener" 2>/dev/null || true; fi
   if [[ -n "$provision" ]]; then sudo -n rm -f -- "$provision/key.cred" && sudo -n rmdir -- "$provision" || rc=1; fi
   sudo -n rm -f -- "$tmp/dummy.cred" || rc=1
+  sudo -n rm -rf -- /var/lib/private/project-manager-agent-broker-dummy /var/lib/project-manager-agent-broker-dummy || rc=1
   rm -f -- "$tmp/port"; rmdir -- "$tmp" || rc=1
   [[ "$rc" == 0 ]] || printf 'Deployment stopped or cleanup incomplete; inspect sanitized status.\n' >&2
   exit "$rc"
@@ -140,7 +141,14 @@ run_broker() {
     -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "$dest/broker-service.mjs" "$@"
 }
 run_broker "ai-box-broker-deploy-$suffix" "$tmp/dummy.cred" --self-test "$port"
-run_broker "ai-box-broker-comm-$suffix" "$tmp/dummy.cred" --self-test-comm
+sudo -n rm -rf -- /var/lib/private/project-manager-agent-broker-dummy /var/lib/project-manager-agent-broker-dummy
+run_comm_dummy() {
+  sudo -n systemd-run --unit=ai-box-broker-comm-dummy --wait --pipe --collect "${sandbox[@]}" \
+    -p StateDirectory=project-manager-agent-broker-dummy -p StateDirectoryMode=0700 \
+    -p "LoadCredentialEncrypted=developer-app-key:$tmp/dummy.cred" "$node" "$dest/broker-service.mjs" --self-test-comm
+}
+run_comm_dummy
+run_comm_dummy
 positive_probe || fail 'Loopback listener became unavailable; denial proof inconclusive.'
 printf '%s\n' 'PASS: Root-owned broker service smoke test and controlled network denial completed.'
 if [[ "$mode" == --prepare ]]; then
@@ -176,7 +184,7 @@ fi
 if [[ "$mode" == --verify-comment ]]; then
   read -r -p 'Confirm separately approved one-time live comment gate on issue #43. Type COMMENT-VERIFY: ' comment_approval
   [[ "$comment_approval" == COMMENT-VERIFY ]] || fail 'Live comment gate not approved.'
-  sudo -n systemd-run --unit="ai-box-broker-comment-$suffix" --wait --pipe --collect "${sandbox[@]}" \
+  sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
     -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
     -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --verify-comment
   printf '%s\n' 'PASS: Owner-operated one-time live comment verification complete. Token revoked; no autonomous loop enabled.'

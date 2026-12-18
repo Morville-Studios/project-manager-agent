@@ -1,7 +1,6 @@
 // One-shot trusted service entrypoint, installed only into a root-owned directory.
 import { generateKeyPairSync } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { accessSync, constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
@@ -14,14 +13,19 @@ function assertCleanEnvironment() {
   }
 }
 
-function resolveProtectedStateFile() {
+function resolveProtectedStateFile(mode) {
   const dir = process.env.STATE_DIRECTORY;
-  if (!dir || (!dir.startsWith('/var/lib/private/') && !dir.startsWith('/var/lib/project-manager-agent-broker')))
-    throw new Error('Protected service state directory required.');
-  const info = lstatSync(dir);
-  if (!info.isDirectory() || (info.mode & 0o022) !== 0)
-    throw new Error('Protected state directory permissions invalid.');
-  return join(dir, 'comm-state.json');
+  if (!dir) throw new Error('Protected service state directory required.');
+  const expected = mode === '--self-test-comm'
+    ? ['/var/lib/private/project-manager-agent-broker-dummy', '/var/lib/project-manager-agent-broker-dummy']
+    : ['/var/lib/private/project-manager-agent-broker', '/var/lib/project-manager-agent-broker'];
+  const resolved = realpathSync(dir);
+  if (!expected.includes(resolved))
+    throw new Error('Unexpected service state directory path.');
+  const info = lstatSync(resolved);
+  if (!info.isDirectory() || (info.mode & 0o077) !== 0 || info.uid !== process.getuid())
+    throw new Error('Protected state directory ownership or permissions invalid.');
+  return join(resolved, 'comm-state.json');
 }
 
 function buildTrustedServicePolicy(pinnedIssues, stateFile, now = Date.now()) {
@@ -74,15 +78,19 @@ export function probeDenied(port) {
   });
 }
 
-async function runDummyCommGate() {
+async function runDummyCommGate(stateFile) {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
   const now = Date.now();
-  const dir = mkdtempSync(join(tmpdir(), 'pma-comm-gate-'));
-  const stateFile = join(dir, 'state.json');
   const dummyToken = 'ghs_DUMMY_COMM_GATE_TOKEN_NOT_REAL';
   let mintCount = 0;
   let revokeCount = 0;
+
+  let priorPosted = false;
+  try {
+    const existing = JSON.parse(readFileSync(stateFile, 'utf8'));
+    priorPosted = existing?.claims?.['gate-post-1']?.status === 'posted';
+  } catch { /* first run */ }
 
   const mockReq = async (method, path, _cred, body) => {
     if (path === '/app') return { id: 6264319, slug: 'morville-agent-developer', owner: { login: 'Morville-Studios', type: 'Organization' } };
@@ -110,53 +118,45 @@ async function runDummyCommGate() {
     throw new Error('Unexpected mock path');
   };
 
-  const trustedPolicy = {
-    callerRole: 'developer',
-    expectedAssignedAgent: 'developer',
-    pinnedIssues: [41],
-    stateFile,
-    now
-  };
+  const trustedPolicy = buildTrustedServicePolicy([41], stateFile, now);
 
+  // 1. Negative: forged/mismatched assignment rejected without minting.
+  let rejected = false;
   try {
-    // 1. Negative: forged/mismatched assignment rejected without minting.
-    let rejected = false;
-    try {
-      await readAssignedDiscussion(pem, { ...trustedPolicy, expectedAssignedAgent: 'qa' }, { issueNumber: 41 }, mockReq);
-    } catch (e) { rejected = e instanceof BrokerError; }
-    if (!rejected || mintCount !== 0) throw new Error('Unassigned caller was not rejected before minting.');
+    await readAssignedDiscussion(pem, { ...trustedPolicy, expectedAssignedAgent: 'qa' }, { issueNumber: 41 }, mockReq);
+  } catch (e) { rejected = e instanceof BrokerError; }
+  if (!rejected || mintCount !== 0) throw new Error('Unassigned caller was not rejected before minting.');
 
-    // 2. Positive: bounded read of pinned/assigned discussion + token revocation.
-    const readRes = await readAssignedDiscussion(pem, trustedPolicy, { issueNumber: 41 }, mockReq);
-    if (!readRes.untrustedData || readRes.comments.length !== 1 || !readRes.tokenRevoked)
-      throw new Error('Positive discussion read gate failed.');
+  // 2. Positive: bounded read of pinned/assigned discussion + token revocation.
+  const readRes = await readAssignedDiscussion(pem, trustedPolicy, { issueNumber: 41 }, mockReq);
+  if (!readRes.untrustedData || readRes.comments.length !== 1 || !readRes.tokenRevoked)
+    throw new Error('Positive discussion read gate failed.');
 
-    // 3. Negative: secret pattern rejected without minting.
-    rejected = false;
-    try {
-      await postAssignedComment(pem, trustedPolicy, {
-        issueNumber: 41, body: 'Leak ' + dummyToken, idempotencyKey: 'gate-secret-1'
-      }, mockReq);
-    } catch (e) { rejected = e instanceof BrokerError; }
-    if (!rejected || mintCount !== 1) throw new Error('Secret pattern was not rejected before minting.');
-
-    // 4. Positive: attributable comment + durable idempotency + token revocation.
-    const posted = await postAssignedComment(pem, trustedPolicy, {
-      issueNumber: 41, body: 'Dummy gate verification.', idempotencyKey: 'gate-post-1'
+  // 3. Negative: secret pattern rejected without minting.
+  rejected = false;
+  try {
+    await postAssignedComment(pem, trustedPolicy, {
+      issueNumber: 41, body: 'Leak ' + dummyToken, idempotencyKey: 'gate-secret-1'
     }, mockReq);
-    if (posted.commentId !== 9001 || !posted.tokenRevoked || posted.replayed) throw new Error('Unexpected post gate result.');
+  } catch (e) { rejected = e instanceof BrokerError; }
+  if (!rejected || mintCount !== 1) throw new Error('Secret pattern was not rejected before minting.');
 
-    // 5. Positive: idempotent replay skips GitHub mint/post/revoke.
-    const replay = await postAssignedComment(pem, { ...trustedPolicy, now: now + 1000 }, {
-      issueNumber: 41, body: 'Dummy gate verification.', idempotencyKey: 'gate-post-1'
-    }, mockReq);
-    if (!replay.replayed || replay.commentId !== 9001) throw new Error('Idempotent replay check failed.');
+  // 4. Positive: attributable comment (or restart replay) + token revocation.
+  const posted = await postAssignedComment(pem, trustedPolicy, {
+    issueNumber: 41, body: 'Dummy gate verification.', idempotencyKey: 'gate-post-1'
+  }, mockReq);
+  if (posted.commentId !== 9001 || !posted.tokenRevoked || posted.replayed !== priorPosted)
+    throw new Error('Unexpected post/restart gate result.');
 
-    if (mintCount !== 2 || revokeCount !== 2)
-      throw new Error('Unexpected mock mint/revoke count: ' + mintCount + '/' + revokeCount);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  // 5. Positive: in-process idempotent replay skips GitHub mint/post/revoke.
+  const replay = await postAssignedComment(pem, { ...trustedPolicy, now: now + 1000 }, {
+    issueNumber: 41, body: 'Dummy gate verification.', idempotencyKey: 'gate-post-1'
+  }, mockReq);
+  if (!replay.replayed || replay.commentId !== 9001) throw new Error('Idempotent replay check failed.');
+
+  const expectedMints = priorPosted ? 1 : 2;
+  if (mintCount !== expectedMints || revokeCount !== expectedMints)
+    throw new Error('Unexpected mock mint/revoke count: ' + mintCount + '/' + revokeCount);
 }
 
 async function main() {
@@ -175,15 +175,16 @@ async function main() {
       console.log('PASS: Broker Node service identity, dummy credential, host-key denial and unrelated loopback denial.');
     } else if (mode === '--self-test-comm') {
       if (!key.equals(Buffer.from(dummy))) throw new Error('Wrong dummy credential.');
-      await runDummyCommGate();
-      console.log('PASS: Communication broker dummy gate (identity, assignment binding, secret rejection, idempotency, mock token revocation).');
+      const stateFile = resolveProtectedStateFile(mode);
+      await runDummyCommGate(stateFile);
+      console.log('PASS: Communication broker dummy gate (identity, StateDirectory, assignment binding, secret rejection, idempotency/restart, mock token revocation).');
     } else if (mode === '--verify-read-only') {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const receipt = await verifyDeveloperInstallation(key);
       console.log('PASS: Developer App read-only verification; sanitized receipt: ' + JSON.stringify(receipt));
     } else {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
-      const stateFile = resolveProtectedStateFile();
+      const stateFile = resolveProtectedStateFile(mode);
       const trustedPolicy = buildTrustedServicePolicy([liveCommentGateConfig.issueNumber], stateFile);
       const receipt = await postAssignedComment(key, trustedPolicy, liveCommentGateConfig);
       console.log('PASS: Developer App live comment verification; sanitized receipt: ' + JSON.stringify(receipt));
