@@ -22,6 +22,7 @@ Other commands:
 | `npm run setup:check` | Read-only probes; no inference or GitHub writes. Missing optional tools are printed, not installed. |
 | `npm run setup:diagnose` | One local Qwen request, plus at most one formatting retry, using categorical preflight observations only. Advice is printed locally; never executed or transmitted to GitHub. |
 | `npm run setup:pilot` | Preflight and explicit confirmation for the pinned pilot. |
+| `npm run setup:broker-check` | Explicit owner-approved dummy credential isolation gate; no real App keys. |
 | `npm test` | Dependency-free validation and mocked publication tests. |
 | `npm run setup:publish` | Future owner-authorized draft PR and issue response using a separate broker-provided runtime token. See gate below. |
 
@@ -74,3 +75,27 @@ After merging and pulling this change, run `npm run setup:diagnose` to verify a 
 Rationale: owner reported previous truncated responses and requested using existing extended-context variants. Related threats T06/T07 (compute exhaustion and paid fallback), and T02/T05 (model output is data; task budgets must be enforced outside the model). Sequential local inference, explicit sizes, bounded output, and fail-closed runtime checks are preferred to unbounded token generation, silent fallback or assuming a tag proves configuration. No OpenCode sandbox, autonomous agent dispatch, credential or permission changes in this increment.
 
 References: [Ollama context length](https://docs.ollama.com/context-length), [Modelfile parameters](https://docs.ollama.com/modelfile), [show model details](https://docs.ollama.com/api-reference/show-model-details), [running models](https://docs.ollama.com/api/ps).
+
+## Credential broker isolation gate (issue #29)
+
+Status: broker core and dummy verification automation, not deployed. Related SEC-002, SEC-003, GOV-007; threats T01, T02, T04, T05, T08, T12. Keep model inference separate from credential handling. The first broker increment has no listener or live CLI and does not expose a token to the model, worker or setup diagnostics. It is intentionally limited to a fixed read-only developer App verification; no generic HTTP proxy or worker-supplied API path.
+
+From the reviewed merged checkout, as the owner:
+
+```sh
+npm run setup:broker-check
+```
+
+Type VERIFY for both SEC-003 profiles (preferred on the TPM2-capable reference host), or VERIFY-HOST to explicitly test only the standard profile. This is a single interactive dummy-only run. The script asks before calling sudo, then uses bounded transient systemd units and the existing host key. It never generates, prints, replaces or copies the host key. It verifies root ownership/mode, both selected encryption roundtrips, credential delivery to non-root DynamicUser units, host-key denial, explicit cross-service permissions denial while the holder remains active, and invalid credential startup failure (243/CREDENTIALS). No network is available to the dummy service; home and host writes are restricted. Temporary ciphertext and invalid fixtures are removed and the holder is stopped on exit; the persistent host key remains untouched. Cleanup failure is reported. No GitHub App key, API call, model inference, permanent service or new user is created. Share only sanitized PASS/failure lines, not real credentials. Never run a PR-supplied script or use a root shell.
+
+The existing host key is on unencrypted media in the reference deployment. Host-only encryption remains vulnerable to offline theft of both key and ciphertext; prefer host+TPM2, and plan disk protection and owner-controlled revocation/reprovisioning. A failed TPM test must not silently fall back to host-only.
+
+### Broker core and future activation gates
+
+The deterministic core verifies the registered developer App's immutable ID, slug and organization owner, verifies selected-repository installation identity and suspension state, and uses a time-bounded RS256 App JWT to request an installation token with only the pilot repository ID and Issues read permission (Metadata read is implicit). It validates returned expiry and exact permission map, confirms the token's repository inventory, reads only the pinned pilot issue, then revokes the token even when a post-mint validation fails. Only a sanitized verification receipt is returned. Network calls use the fixed GitHub API origin, no redirects, bounded response size and timeout, and no retries. A failed revocation is an explicit failure; token loss after an uncertain mint response may require owner revocation or expiry. The repository inventory verifies *token* scope, not the full App installation inventory. Verify actual saved App permissions and selected repository separately before key provisioning.
+
+The read-only broker operation is deliberately not exposed as a runnable live service in this change. Before real signing-key generation or use: review the dummy isolation results, agree the root-owned deployment path and trusted system Node runtime, install a dedicated service identity with encrypted systemd credentials and necessary HTTPS-only egress controls, verify separation from Ollama and any Docker/LXD/admin group, confirm installation selection and role permissions, and implement SEC-002 independent authenticated approval. The dummy no-network profile cannot simply become the live GitHub service. Do not pass a private key or token to npm, OpenCode, chat, repository, worker environment, or a general model tool. Rotations/revocations and recovery must be owner-controlled and tested. Root/trusted runtime compromise is out of the credential boundary.
+
+Tests exercise ephemeral RSA JWT signing, exact requested token scope, incorrect App/installation rejection, expiry/permission/repository rejection, revocation on error, and sanitized failure handling. Shell syntax was checked in development; real systemd unit behavior and network/App calls were not executed there. The read-only core is not yet a credential provisioning tool or production permission broker, and does not authorize publication, merges or user administration.
+
+References: [systemd credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html), [GitHub App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app), [Installation access tokens](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app).
