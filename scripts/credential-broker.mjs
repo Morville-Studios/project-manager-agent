@@ -5,6 +5,8 @@ import { createPrivateKey, sign } from 'node:crypto';
 export const brokerConfig = Object.freeze({
   appId: 6264319,
   appSlug: 'morville-agent-developer',
+  botUserId: 370236166,
+  botLogin: 'morville-agent-developer[bot]',
   org: 'Morville-Studios',
   repo: 'Morville-Studios/project-manager-agent',
   repoId: 1499961954

@@ -1,21 +1,26 @@
-// Bounded communication-only broker (issue #41, GOV-008).
+// Bounded communication-only broker (issues #41, #43, GOV-008).
 // Core functions accept injected `request` / `now` for dummy/mock verification;
 // live authenticated runtime must supply `trustedPolicy` from the root-owned service, never from AI workers.
 // No branch writes, draft PRs, project mutations, or raw credentials returned to agents.
 import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { brokerConfig, BrokerError, deny, githubRequest, mintVerifiedToken, revokeToken } from './credential-broker.mjs';
 
-const { appId, appSlug, repo, repoId } = brokerConfig;
+const { appId, botUserId, botLogin, repo, repoId } = brokerConfig;
 const allowedRoles = new Set(['developer']);
-const botLogin = appSlug + '[bot]';
 const maxCommentBodyLength = 4000;
 const maxIssueBodyLength = 8000;
 const defaultPerPage = 50;
 const maxCommentPages = 2;
 const defaultCooldownMs = 30_000;
 const idempotencyPattern = /^[A-Za-z0-9_.:-]{8,128}$/;
+
+export const liveCommentGateConfig = Object.freeze({
+  issueNumber: 43,
+  body: 'Owner-operated live communication broker verification (#43, GOV-008).',
+  idempotencyKey: 'issue-43-live-comment-gate-v1'
+});
 
 const secretPatterns = [
   /gh[pousr]_[A-Za-z0-9_.-]{8,}/,
@@ -29,6 +34,15 @@ const secretPatterns = [
 
 function sha256Hex(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function verifyBotIdentity(user) {
+  return Boolean(
+    user &&
+    user.id === botUserId &&
+    user.login === botLogin &&
+    user.type === 'Bot'
+  );
 }
 
 function validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, requireState = false) {
@@ -99,12 +113,31 @@ function boundText(value, maxLen) {
   return value.length <= maxLen ? value : value.slice(0, maxLen) + '...[truncated]';
 }
 
+function emptyState() {
+  return { claims: {}, lastPostedAtByIssue: {}, lastReservedAtByIssue: {}, revocationEscalation: null };
+}
+
+function normalizeState(parsed) {
+  if (!parsed || typeof parsed !== 'object' || !parsed.claims || !parsed.lastPostedAtByIssue)
+    deny('Durable idempotency state is malformed.');
+  return {
+    claims: parsed.claims,
+    lastPostedAtByIssue: parsed.lastPostedAtByIssue,
+    lastReservedAtByIssue: parsed.lastReservedAtByIssue ?? {},
+    revocationEscalation: parsed.revocationEscalation ?? null
+  };
+}
+
 function assertProtectedStatePaths(stateFile) {
   const dir = dirname(stateFile);
+  const uid = process.getuid ? process.getuid() : null;
   let dirInfo;
   try { dirInfo = lstatSync(dir); } catch { deny('Protected state directory does not exist.'); }
   if (!dirInfo.isDirectory() || (dirInfo.mode & 0o022) !== 0)
     deny('State directory must be a non-symlink directory not writable by group or others.');
+  if (uid !== null && dirInfo.uid !== uid && dirInfo.uid !== 0)
+    deny('State directory ownership is not trusted.');
+
   let fileInfo;
   try { fileInfo = lstatSync(stateFile); } catch (error) {
     if (error?.code === 'ENOENT') return;
@@ -112,44 +145,137 @@ function assertProtectedStatePaths(stateFile) {
   }
   if (!fileInfo.isFile() || (fileInfo.mode & 0o077) !== 0)
     deny('State file must be a regular file with 0600 permissions.');
+  if (uid !== null && fileInfo.uid !== uid && fileInfo.uid !== 0)
+    deny('State file ownership is not trusted.');
 }
 
-function withStateLock(stateFile, fn) {
+function fsyncDirectory(dir) {
+  const dirFd = openSync(dir, 'r');
+  try { fsyncSync(dirFd); }
+  finally { closeSync(dirFd); }
+}
+
+function persistStateAtomically(stateFile, nextState) {
+  const dir = dirname(stateFile);
+  const tmp = join(dir, '.state-' + process.pid + '-' + Date.now() + '.tmp');
+  const tmpFd = openSync(tmp, 'wx', 0o600);
+  try {
+    writeFileSync(tmpFd, JSON.stringify(nextState, null, 2) + '\n', 'utf8');
+    fsyncSync(tmpFd);
+  } finally {
+    closeSync(tmpFd);
+  }
+  renameSync(tmp, stateFile);
+  fsyncDirectory(dir);
+}
+
+function withStateLock(stateFile, fn, now = Date.now()) {
   assertProtectedStatePaths(stateFile);
   const lockFile = stateFile + '.lock';
   let fd;
   try {
     fd = openSync(lockFile, 'wx', 0o600);
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: now }), 'utf8');
   } catch {
     deny('Idempotency state is locked; concurrent or unclean operation requires inspection.');
   }
   try {
-    let state = { claims: {}, lastPostedAtByIssue: {} };
+    let state = emptyState();
     try {
       const raw = readFileSync(stateFile, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object' || !parsed.claims || !parsed.lastPostedAtByIssue)
-        deny('Durable idempotency state is malformed.');
-      state = parsed;
+      state = normalizeState(JSON.parse(raw));
     } catch (error) {
       if (error instanceof BrokerError) throw error;
       if (error?.code !== 'ENOENT') deny('Durable idempotency state could not be read.');
     }
-    return fn(state, nextState => {
-      const tmp = join(dirname(stateFile), '.state-' + process.pid + '-' + Date.now() + '.tmp');
-      const tmpFd = openSync(tmp, 'wx', 0o600);
-      try {
-        writeFileSync(tmpFd, JSON.stringify(nextState, null, 2) + '\n', 'utf8');
-        fsyncSync(tmpFd);
-      } finally {
-        closeSync(tmpFd);
-      }
-      renameSync(tmp, stateFile);
-    });
+    return fn(state, nextState => persistStateAtomically(stateFile, nextState));
   } finally {
     try { closeSync(fd); } catch { /* ignore */ }
     try { unlinkSync(lockFile); } catch { /* ignore */ }
   }
+}
+
+function recordRevocationEscalation(stateFile, operation, issueNumber, now) {
+  if (!stateFile) return;
+  try {
+    withStateLock(stateFile, (state, save) => {
+      state.revocationEscalation = { active: true, detectedAt: now, operation, issueNumber };
+      save(state);
+    }, now);
+  } catch {
+    // Preserve original revocation escalation error if state lock is unavailable.
+  }
+}
+
+/**
+ * Explicit owner-operated recovery to clear a persisted revocation escalation after token expiry (>65m)
+ * or key rotation/suspension.
+ *
+ * @param {string} stateFile
+ * @param {{ ownerCleared: boolean, now?: number }} opts
+ */
+export function clearRevocationEscalation(stateFile, opts) {
+  if (!opts || opts.ownerCleared !== true) deny('Explicit ownerCleared=true confirmation is required.');
+  const now = opts.now ?? Date.now();
+  return withStateLock(stateFile, (state, save) => {
+    const hadEscalation = Boolean(state.revocationEscalation?.active);
+    state.revocationEscalation = null;
+    save(state);
+    return { cleared: hadEscalation };
+  }, now);
+}
+
+/**
+ * Explicit crash-recovery helper: clears stale lock/tmp artifacts older than staleLockMs
+ * and transitions leftover in-flight 'claimed' entries to 'uncertain' so they can be reconciled.
+ *
+ * @param {string} stateFile
+ * @param {{ now?: number, staleLockMs?: number }} [opts]
+ */
+export function recoverStateAfterCrash(stateFile, opts = {}) {
+  const now = opts.now ?? Date.now();
+  const staleLockMs = opts.staleLockMs ?? 120_000;
+  if (!Number.isSafeInteger(staleLockMs) || staleLockMs < 0) deny('Invalid staleLockMs.');
+  assertProtectedStatePaths(stateFile);
+
+  const lockFile = stateFile + '.lock';
+  let removedStaleLock = false;
+  try {
+    const lockInfo = lstatSync(lockFile);
+    if (!lockInfo.isFile()) deny('Lock path is not a regular file.');
+    let startedAt = lockInfo.mtimeMs;
+    try {
+      const parsed = JSON.parse(readFileSync(lockFile, 'utf8'));
+      if (Number.isFinite(parsed?.startedAt)) startedAt = parsed.startedAt;
+    } catch { /* use mtimeMs */ }
+    if (now - startedAt < staleLockMs) deny('Active lock is not stale; aborting crash recovery.');
+    unlinkSync(lockFile);
+    removedStaleLock = true;
+  } catch (error) {
+    if (error instanceof BrokerError) throw error;
+    if (error?.code !== 'ENOENT') deny('Failed to inspect lock file during crash recovery.');
+  }
+
+  return withStateLock(stateFile, (state, save) => {
+    const dir = dirname(stateFile);
+    let removedTmpFiles = 0;
+    for (const entry of readdirSync(dir)) {
+      if (entry.startsWith('.state-') && entry.endsWith('.tmp')) {
+        unlinkSync(join(dir, entry));
+        removedTmpFiles++;
+      }
+    }
+    let transitionedClaims = 0;
+    for (const claim of Object.values(state.claims)) {
+      if (claim && claim.status === 'claimed' && now - (claim.updatedAt ?? claim.createdAt ?? 0) >= staleLockMs) {
+        claim.status = 'uncertain';
+        claim.updatedAt = now;
+        transitionedClaims++;
+      }
+    }
+    save(state);
+    return { removedStaleLock, removedTmpFiles, transitionedClaims };
+  }, now);
 }
 
 /**
@@ -158,15 +284,22 @@ function withStateLock(stateFile, fn) {
  * and revokes the token before returning.
  *
  * @param {string | Buffer} key
- * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], now?: number }} trustedPolicy
+ * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile?: string, now?: number }} trustedPolicy
  * @param {{ issueNumber: number, maxPages?: number, callerRole?: string, assignedAgent?: string }} workerRequest
  * @param {import('./credential-broker.mjs').BrokerRequest} [request]
  */
 export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, request = githubRequest) {
-  const { issueNumber, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, false);
+  const { issueNumber, stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest, false);
   const pagesLimit = workerRequest.maxPages === undefined ? maxCommentPages : workerRequest.maxPages;
   if (!Number.isSafeInteger(pagesLimit) || pagesLimit < 1 || pagesLimit > maxCommentPages)
     deny('Invalid maxPages bound.');
+
+  if (stateFile) {
+    withStateLock(stateFile, state => {
+      if (state.revocationEscalation?.active)
+        deny('Active token revocation escalation in persistent state; owner clearance required.');
+    }, now);
+  }
 
   let token;
   let result;
@@ -217,7 +350,10 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
   } finally {
     if (token) {
       try { await revokeToken(token, request); }
-      catch { failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.'); }
+      catch {
+        recordRevocationEscalation(stateFile, 'read_discussion', issueNumber, now);
+        failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.');
+      }
       token = undefined;
     }
   }
@@ -229,7 +365,7 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
 /**
  * Posts one attributable conversation comment on a trusted pinned/assigned issue or PR.
  * Reuses existing Developer App Pull requests: Write ceiling (never requests Issues: Write or Contents: Write).
- * Serializes durable idempotency claim (with payloadHash) BEFORE posting; marks uncertain outcomes for reconciliation.
+ * Serializes per-issue concurrent claim reservation & durable idempotency claim BEFORE posting.
  *
  * @param {string | Buffer} key
  * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile: string, cooldownMs?: number, now?: number }} trustedPolicy
@@ -244,6 +380,9 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
   const payloadHash = sha256Hex(formattedPayload);
 
   const preflight = withStateLock(stateFile, (state, save) => {
+    if (state.revocationEscalation?.active)
+      deny('Active token revocation escalation in persistent state; owner clearance required.');
+
     const existing = state.claims[idempotencyKey];
     if (existing) {
       if (existing.issueNumber !== issueNumber) deny('Idempotency key already bound to a different issue.');
@@ -253,16 +392,31 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
       }
       deny('Comment idempotency key is in ' + existing.status + ' state; reconcile before retrying.');
     }
-    const lastPosted = state.lastPostedAtByIssue[String(issueNumber)] ?? 0;
-    if (now - lastPosted < cooldownMs) deny('Comment rate limit cooldown active for issue #' + issueNumber + '.');
+
+    // Per-issue concurrent claim reservation: block new keys while another claim on this issue is in-flight or uncertain.
+    for (const [otherKey, claim] of Object.entries(state.claims)) {
+      if (claim && claim.issueNumber === issueNumber && (claim.status === 'claimed' || claim.status === 'uncertain')) {
+        deny('An in-flight or uncertain comment claim (' + otherKey + ') already exists for issue #' + issueNumber + '.');
+      }
+    }
+
+    const lastActivity = Math.max(
+      state.lastPostedAtByIssue[String(issueNumber)] ?? 0,
+      state.lastReservedAtByIssue[String(issueNumber)] ?? 0
+    );
+    if (now - lastActivity < cooldownMs) deny('Comment rate limit cooldown active for issue #' + issueNumber + '.');
+
     state.claims[idempotencyKey] = { status: 'claimed', issueNumber, role, payloadHash, createdAt: now, updatedAt: now };
+    state.lastReservedAtByIssue[String(issueNumber)] = now;
     save(state);
     return { replay: false };
-  });
+  }, now);
 
   if (preflight.replay) {
     return {
       appId,
+      botUserId,
+      botLogin,
       repoId,
       issueNumber,
       commentId: preflight.commentId,
@@ -289,6 +443,8 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
     postAttempted = true;
     const created = await request('POST', '/repos/' + repo + '/issues/' + issueNumber + '/comments', token, { body: formattedPayload });
     if (!Number.isSafeInteger(created?.id) || created.id <= 0) deny('Unexpected comment creation response.');
+    if (created.user !== undefined && !verifyBotIdentity(created.user))
+      deny('Created comment attribution did not match immutable developer bot identity.');
     postConfirmed = true;
 
     withStateLock(stateFile, (state, save) => {
@@ -303,10 +459,12 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
       };
       state.lastPostedAtByIssue[String(issueNumber)] = now;
       save(state);
-    });
+    }, now);
 
     result = {
       appId,
+      botUserId,
+      botLogin,
       installationId: minted.installationId,
       repoId,
       issueNumber,
@@ -316,20 +474,25 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
       tokenRevoked: true
     };
   } catch (error) {
-    if (postAttempted && !postConfirmed) {
-      withStateLock(stateFile, (state, save) => {
-        if (state.claims[idempotencyKey] && state.claims[idempotencyKey].status === 'claimed') {
-          state.claims[idempotencyKey].status = 'uncertain';
-          state.claims[idempotencyKey].updatedAt = now;
-          save(state);
-        }
-      });
-    }
+    withStateLock(stateFile, (state, save) => {
+      const claim = state.claims[idempotencyKey];
+      if (!claim || claim.status !== 'claimed') return;
+      if (postAttempted && !postConfirmed) {
+        claim.status = 'uncertain';
+        claim.updatedAt = now;
+      } else if (!postAttempted) {
+        delete state.claims[idempotencyKey];
+      }
+      save(state);
+    }, now);
     failure = error instanceof BrokerError ? error : new BrokerError('Comment publication failed; reconcile uncertain state.');
   } finally {
     if (token) {
       try { await revokeToken(token, request); }
-      catch { failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.'); }
+      catch {
+        recordRevocationEscalation(stateFile, 'post_comment', issueNumber, now);
+        failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.');
+      }
       token = undefined;
     }
   }
@@ -341,7 +504,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
 /**
  * Reconciles an uncertain idempotency claim using a read-only token ({ issues: 'read' }).
  * Requires claim status === 'uncertain' (never reconciles in-flight 'claimed' entries).
- * Verifies immutable bot authorship (morville-agent-developer[bot], type Bot) and exact payloadHash.
+ * Verifies immutable bot numeric ID (370236166), login, type, and exact payloadHash.
  * Absence from bounded pages is inconclusive: retains 'uncertain' state rather than deleting the claim.
  *
  * @param {string | Buffer} key
@@ -354,12 +517,14 @@ export async function reconcileUncertainComment(key, trustedPolicy, workerReques
   const idempotencyKey = validateIdempotencyKey(workerRequest.idempotencyKey);
 
   const claimSnapshot = withStateLock(stateFile, state => {
+    if (state.revocationEscalation?.active)
+      deny('Active token revocation escalation in persistent state; owner clearance required.');
     const existing = state.claims[idempotencyKey];
     if (!existing || existing.issueNumber !== issueNumber) deny('No matching idempotency claim to reconcile.');
     if (existing.status !== 'uncertain')
       deny('Only uncertain claims can be reconciled (current status: ' + existing.status + ').');
     return { payloadHash: existing.payloadHash };
-  });
+  }, now);
 
   let token;
   let outcome;
@@ -372,8 +537,7 @@ export async function reconcileUncertainComment(key, trustedPolicy, workerReques
       const batch = await request('GET', '/repos/' + repo + '/issues/' + issueNumber + '/comments?per_page=' + defaultPerPage + '&page=' + page, token);
       if (!Array.isArray(batch)) deny('Unexpected reconciliation comments response.');
       match = batch.find(c =>
-        c?.user?.login === botLogin &&
-        c?.user?.type === 'Bot' &&
+        verifyBotIdentity(c?.user) &&
         Number.isSafeInteger(c?.id) && c.id > 0 &&
         typeof c?.body === 'string' &&
         sha256Hex(c.body) === claimSnapshot.payloadHash
@@ -391,19 +555,22 @@ export async function reconcileUncertainComment(key, trustedPolicy, workerReques
         current.updatedAt = now;
         state.lastPostedAtByIssue[String(issueNumber)] = now;
         save(state);
-        return { reconciledStatus: 'posted', commentId: match.id, idempotencyKey, tokenRevoked: true };
+        return { reconciledStatus: 'posted', commentId: match.id, botUserId, idempotencyKey, tokenRevoked: true };
       }
       // Absence is inconclusive due to pagination/eventual consistency; retain uncertain claim.
       current.updatedAt = now;
       save(state);
-      return { reconciledStatus: 'inconclusive', commentId: null, idempotencyKey, tokenRevoked: true };
-    });
+      return { reconciledStatus: 'inconclusive', commentId: null, botUserId, idempotencyKey, tokenRevoked: true };
+    }, now);
   } catch (error) {
     failure = error instanceof BrokerError ? error : new BrokerError('Comment reconciliation failed; inspect trusted service status.');
   } finally {
     if (token) {
       try { await revokeToken(token, request); }
-      catch { failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.'); }
+      catch {
+        recordRevocationEscalation(stateFile, 'reconcile_comment', issueNumber, now);
+        failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.');
+      }
       token = undefined;
     }
   }

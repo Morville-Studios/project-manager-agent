@@ -4,7 +4,14 @@ import { generateKeyPairSync } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { postAssignedComment, readAssignedDiscussion, reconcileUncertainComment } from '../scripts/communication-broker.mjs';
+import {
+  clearRevocationEscalation,
+  liveCommentGateConfig,
+  postAssignedComment,
+  readAssignedDiscussion,
+  reconcileUncertainComment,
+  recoverStateAfterCrash
+} from '../scripts/communication-broker.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -38,7 +45,14 @@ function createMockGitHub(overrides: Record<string, unknown> = {}) {
     [`GET /repos/${repo}/issues/41/comments?per_page=50&page=1`]: [
       { id: 101, user: { login: 'adonisv79', type: 'User' }, created_at: '2026-12-18T11:00:00Z', body: 'Proceed with dummy-first.' }
     ],
-    [`POST /repos/${repo}/issues/41/comments`]: { id: 555 },
+    [`POST /repos/${repo}/issues/41/comments`]: {
+      id: 555,
+      user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' }
+    },
+    [`POST /repos/${repo}/issues/43/comments`]: {
+      id: 888,
+      user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' }
+    },
     'DELETE /installation/token': null,
     ...overrides
   };
@@ -199,7 +213,6 @@ test('postAssignedComment rejects unpinned issues, secret leaks, unprotected sta
 test('uncertain reconciliation verifies bot identity & payloadHash, retains inconclusive claims, blocks in-flight, and serializes races', async () => {
   await withTempState(async (stateFile, dir) => {
     const policy = basePolicy(stateFile);
-    const input = { issueNumber: 41, body: 'Status update', idempotencyKey: 'k-uncertain-1' };
 
     // 1. In-flight 'claimed' state (e.g. simulated crash before post confirmation) blocks blind retry AND blocks reconciliation
     writeFileSync(stateFile, JSON.stringify({
@@ -215,6 +228,11 @@ test('uncertain reconciliation verifies bot identity & payloadHash, retains inco
     await assert.rejects(() => reconcileUncertainComment(key, policy, {
       issueNumber: 41, idempotencyKey: 'k-inflight-1'
     }, createMockGitHub().request), /Only uncertain claims/);
+  });
+
+  await withTempState(async stateFile => {
+    const policy = basePolicy(stateFile);
+    const input = { issueNumber: 41, body: 'Status update', idempotencyKey: 'k-uncertain-1' };
 
     // 2. Network timeout transitions 'claimed' -> 'uncertain'
     const failing = createMockGitHub({ [`POST /repos/${repo}/issues/41/comments`]: new Error('network timeout') });
@@ -222,11 +240,12 @@ test('uncertain reconciliation verifies bot identity & payloadHash, retains inco
     assert.equal(failing.calls.at(-1)?.method, 'DELETE');
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).claims['k-uncertain-1'].status, 'uncertain');
 
-    // 3. Forged marker from non-bot user or mismatched payload is ignored; absence retains 'uncertain' (inconclusive)
+    // 3. Forged marker from non-bot user, spoofed numeric bot ID, or mismatched payload is ignored; absence retains 'uncertain' (inconclusive)
     const forged = createMockGitHub({
       [`GET /repos/${repo}/issues/41/comments?per_page=50&page=1`]: [
-        { id: 700, user: { login: 'attacker', type: 'User' }, body: '[developer] Status update\n\n<!-- pma-idempotency:k-uncertain-1 -->' },
-        { id: 701, user: { login: 'morville-agent-developer[bot]', type: 'Bot' }, body: '[developer] Tampered\n\n<!-- pma-idempotency:k-uncertain-1 -->' }
+        { id: 700, user: { id: 12345, login: 'attacker', type: 'User' }, body: '[developer] Status update\n\n<!-- pma-idempotency:k-uncertain-1 -->' },
+        { id: 701, user: { id: 999999, login: 'morville-agent-developer[bot]', type: 'Bot' }, body: '[developer] Status update\n\n<!-- pma-idempotency:k-uncertain-1 -->' },
+        { id: 702, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' }, body: '[developer] Tampered\n\n<!-- pma-idempotency:k-uncertain-1 -->' }
       ]
     });
     const inconclusive = await reconcileUncertainComment(key, { ...policy, now: now + 1000 }, {
@@ -236,10 +255,10 @@ test('uncertain reconciliation verifies bot identity & payloadHash, retains inco
     assert.equal(inconclusive.commentId, null);
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).claims['k-uncertain-1'].status, 'uncertain');
 
-    // 4. Genuine bot comment with exact payload reconciles; concurrent race allows only one transition
+    // 4. Genuine bot comment with immutable numeric ID (370236166) and exact payload reconciles; concurrent race allows only one transition
     const landed = createMockGitHub({
       [`GET /repos/${repo}/issues/41/comments?per_page=50&page=1`]: [
-        { id: 777, user: { login: 'morville-agent-developer[bot]', type: 'Bot' }, body: '[developer] Status update\n\n<!-- pma-idempotency:k-uncertain-1 -->' }
+        { id: 777, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' }, body: '[developer] Status update\n\n<!-- pma-idempotency:k-uncertain-1 -->' }
       ]
     });
     const results = await Promise.allSettled([
@@ -281,8 +300,66 @@ test('postAssignedComment rejects minted token with expanded permissions and esc
       },
       'DELETE /installation/token': new Error(dummyToken)
     });
-    await assert.rejects(() => postAssignedComment(key, basePolicy(stateFile), {
+    await assert.rejects(() => postAssignedComment(key, { ...basePolicy(stateFile), now: now + 60_000 }, {
       issueNumber: 41, body: 'Should escalate', idempotencyKey: 'k-bad-scope-2'
     }, revFailReq), /revocation failed/);
+  });
+});
+
+test('per-issue concurrent claim reservation, crash recovery, persistent revocation escalation, and pinned #43 gate', async () => {
+  await withTempState(async (stateFile, dir) => {
+    const policy = basePolicy(stateFile);
+
+    // 1. Per-issue concurrent claim reservation blocks different idempotencyKey while issue has uncertain/claimed entry
+    const timeoutMock = createMockGitHub({ [`POST /repos/${repo}/issues/41/comments`]: new Error('timeout') });
+    await assert.rejects(() => postAssignedComment(key, policy, {
+      issueNumber: 41, body: 'First attempt', idempotencyKey: 'k-reserve-1'
+    }, timeoutMock.request), /reconcile/);
+    await assert.rejects(() => postAssignedComment(key, { ...policy, now: now + 60_000 }, {
+      issueNumber: 41, body: 'Different key', idempotencyKey: 'k-reserve-2'
+    }, createMockGitHub().request), /already exists for issue #41/);
+  });
+
+  await withTempState(async (stateFile, dir) => {
+    const policy = basePolicy(stateFile);
+
+    // 2. Crash recovery cleans stale lock/tmp and transitions stale 'claimed' -> 'uncertain'
+    writeFileSync(stateFile + '.lock', JSON.stringify({ pid: 999999, startedAt: now - 300_000 }), { mode: 0o600 });
+    writeFileSync(join(dir, '.state-crash.tmp'), 'partial', { mode: 0o600 });
+    writeFileSync(stateFile, JSON.stringify({
+      claims: {
+        'k-crashed-1': { status: 'claimed', issueNumber: 41, role: 'developer', payloadHash: '0'.repeat(64), createdAt: now - 300_000, updatedAt: now - 300_000 }
+      },
+      lastPostedAtByIssue: {},
+      lastReservedAtByIssue: {}
+    }), { mode: 0o600 });
+    assert.throws(() => recoverStateAfterCrash(stateFile, { now: now - 250_000, staleLockMs: 120_000 }), /not stale/);
+    const recovered = recoverStateAfterCrash(stateFile, { now, staleLockMs: 120_000 });
+    assert.equal(recovered.removedStaleLock, true);
+    assert.equal(recovered.removedTmpFiles, 1);
+    assert.equal(recovered.transitionedClaims, 1);
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).claims['k-crashed-1'].status, 'uncertain');
+  });
+
+  await withTempState(async stateFile => {
+    const policy = basePolicy(stateFile);
+
+    // 3. Persistent revocation escalation blocks all subsequent broker operations until ownerCleared=true
+    const revFailPost = createMockGitHub({ 'DELETE /installation/token': new Error(dummyToken) });
+    await assert.rejects(() => postAssignedComment(key, policy, {
+      issueNumber: 41, body: 'Triggers revocation failure', idempotencyKey: 'k-esc-1111'
+    }, revFailPost.request), /revocation failed/);
+    await assert.rejects(() => readAssignedDiscussion(key, policy, { issueNumber: 41 }, createMockGitHub().request), /revocation escalation/);
+    assert.throws(() => clearRevocationEscalation(stateFile, { ownerCleared: false }), /ownerCleared=true/);
+    const cleared = clearRevocationEscalation(stateFile, { ownerCleared: true, now: now + 1000 });
+    assert.equal(cleared.cleared, true);
+
+    // 4. Owner-operated #43 gate config succeeds with mock GitHub and immutable bot ID
+    const gatePolicy = { ...policy, pinnedIssues: [liveCommentGateConfig.issueNumber], now: now + 2000 };
+    const gateRes = await postAssignedComment(key, gatePolicy, liveCommentGateConfig, createMockGitHub().request);
+    assert.equal(gateRes.issueNumber, 43);
+    assert.equal(gateRes.commentId, 888);
+    assert.equal(gateRes.botUserId, 370236166);
+    assert.equal(gateRes.tokenRevoked, true);
   });
 });

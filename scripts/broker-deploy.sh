@@ -5,7 +5,7 @@ export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
 mode="${1:---prepare}"
-[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify ) ]] || fail 'Expected --prepare or --verify.'
+[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment ) ]] || fail 'Expected --prepare, --verify, or --verify-comment.'
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
@@ -173,5 +173,14 @@ if ! sudo -n test -f "$credential"; then
   printf '%s\n' 'Encrypted credential provisioned. Retain/remove the downloaded plaintext under owner-controlled recovery policy; never upload or commit it.'
 fi
 [[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
+if [[ "$mode" == --verify-comment ]]; then
+  read -r -p 'Confirm separately approved one-time live comment gate on issue #43. Type COMMENT-VERIFY: ' comment_approval
+  [[ "$comment_approval" == COMMENT-VERIFY ]] || fail 'Live comment gate not approved.'
+  sudo -n systemd-run --unit="ai-box-broker-comment-$suffix" --wait --pipe --collect "${sandbox[@]}" \
+    -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
+    -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --verify-comment
+  printf '%s\n' 'PASS: Owner-operated one-time live comment verification complete. Token revoked; no autonomous loop enabled.'
+  exit 0
+fi
 run_broker "ai-box-broker-live-$suffix" "$credential" --verify-read-only
 printf '%s\n' 'PASS: Owner-operated read-only broker verification complete. No write token, PR, autonomous service or worker credential issued.'

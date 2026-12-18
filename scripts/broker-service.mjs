@@ -6,7 +6,34 @@ import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
-import { postAssignedComment, readAssignedDiscussion } from './communication-broker.mjs';
+import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion } from './communication-broker.mjs';
+
+function assertCleanEnvironment() {
+  for (const name of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+    if (process.env[name] !== undefined) throw new Error('Forbidden runtime environment variable detected.');
+  }
+}
+
+function resolveProtectedStateFile() {
+  const dir = process.env.STATE_DIRECTORY;
+  if (!dir || (!dir.startsWith('/var/lib/private/') && !dir.startsWith('/var/lib/project-manager-agent-broker')))
+    throw new Error('Protected service state directory required.');
+  const info = lstatSync(dir);
+  if (!info.isDirectory() || (info.mode & 0o022) !== 0)
+    throw new Error('Protected state directory permissions invalid.');
+  return join(dir, 'comm-state.json');
+}
+
+function buildTrustedServicePolicy(pinnedIssues, stateFile, now = Date.now()) {
+  return Object.freeze({
+    callerRole: 'developer',
+    expectedAssignedAgent: 'developer',
+    pinnedIssues: Object.freeze([...pinnedIssues]),
+    stateFile,
+    cooldownMs: 30_000,
+    now
+  });
+}
 
 const dummy = 'AI-BOX-BROKER-DEPLOYMENT-DUMMY';
 function checkIdentity() {
@@ -75,7 +102,7 @@ async function runDummyCommGate() {
     if (method === 'GET' && path === '/repos/Morville-Studios/project-manager-agent/issues/41/comments?per_page=50&page=1')
       return [{ id: 101, user: { login: 'adonisv79' }, created_at: '2026-12-18T12:00:00Z', body: 'Dummy comment' }];
     if (method === 'POST' && path === '/repos/Morville-Studios/project-manager-agent/issues/41/comments')
-      return { id: 9001 };
+      return { id: 9001, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' } };
     if (method === 'DELETE' && path === '/installation/token') {
       revokeCount++;
       return null;
@@ -134,10 +161,12 @@ async function runDummyCommGate() {
 
 async function main() {
   const [mode, port, ...extra] = process.argv.slice(2);
-  if (extra.length || (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only') ||
+  if (extra.length ||
+      (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' && mode !== '--verify-comment') ||
       (mode !== '--self-test' && port !== undefined))
     throw new Error('Invalid service mode.');
   checkIdentity();
+  assertCleanEnvironment();
   const key = readCredential();
   try {
     if (mode === '--self-test') {
@@ -148,10 +177,16 @@ async function main() {
       if (!key.equals(Buffer.from(dummy))) throw new Error('Wrong dummy credential.');
       await runDummyCommGate();
       console.log('PASS: Communication broker dummy gate (identity, assignment binding, secret rejection, idempotency, mock token revocation).');
-    } else {
+    } else if (mode === '--verify-read-only') {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const receipt = await verifyDeveloperInstallation(key);
       console.log('PASS: Developer App read-only verification; sanitized receipt: ' + JSON.stringify(receipt));
+    } else {
+      if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
+      const stateFile = resolveProtectedStateFile();
+      const trustedPolicy = buildTrustedServicePolicy([liveCommentGateConfig.issueNumber], stateFile);
+      const receipt = await postAssignedComment(key, trustedPolicy, liveCommentGateConfig);
+      console.log('PASS: Developer App live comment verification; sanitized receipt: ' + JSON.stringify(receipt));
     }
   } finally { key.fill(0); }
 }
