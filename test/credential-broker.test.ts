@@ -74,3 +74,10 @@ test('request failure redacts error and still revokes; revocation failure cannot
   const revoke = fixture({ '/installation/token': new Error(token) });
   await assert.rejects(() => verifyDeveloperInstallation(key, revoke.request, now), /revocation failed/);
 });
+test('mintVerifiedToken escalates revocation failure even when token scope validation also failed', async () => {
+  const { request } = fixture({
+    '/app/installations/1234/access_tokens': { token, expires_at: new Date(now + 3600000).toISOString(), permissions: { issues: 'write', metadata: 'read' } },
+    '/installation/token': new Error(token)
+  });
+  await assert.rejects(() => verifyDeveloperInstallation(key, request, now), /revocation failed/);
+});

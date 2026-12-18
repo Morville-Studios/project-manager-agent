@@ -112,7 +112,12 @@ export async function mintVerifiedToken(key, requestedPermissions, expectedPermi
     verifyRepositories(await request('GET', '/installation/repositories?per_page=2', token));
     return { token, installationId };
   } catch (error) {
-    await revokeToken(token, request).catch(() => {});
+    let revocationFailed = false;
+    try { await revokeToken(token, request); }
+    catch { revocationFailed = true; }
+    if (revocationFailed) {
+      deny('Installation token revocation failed; treat token as live until expiry and escalate.');
+    }
     throw error;
   }
 }
