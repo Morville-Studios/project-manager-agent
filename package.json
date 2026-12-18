@@ -10,6 +10,8 @@
     "setup:diagnose": "node scripts/setup.ts --diagnose",
     "setup:pilot": "node scripts/setup.ts --pilot",
     "setup:broker-check": "bash scripts/broker-check.sh",
+    "setup:broker-deploy": "bash scripts/broker-deploy.sh --prepare",
+    "setup:broker-live": "bash scripts/broker-deploy.sh --verify",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"
   }
