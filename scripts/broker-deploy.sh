@@ -82,7 +82,7 @@ dest=/opt/project-manager-agent-broker
 [[ ! -L "$dest" ]] || fail 'Deployment path is a symlink.'
 sudo -n install -d -o root -g root -m 0755 "$dest"
 trusted_path "$dest" || fail 'Deployment directory is not root-owned and protected.'
-for file in credential-broker.mjs broker-service.mjs; do
+for file in credential-broker.mjs communication-broker.mjs broker-service.mjs; do
   [[ ! -L "$dest/$file" ]] || fail 'Existing deployment file is a symlink.'
   sudo -n install -o root -g root -m 0644 "$scriptdir/$file" "$dest/$file"
 done
@@ -140,6 +140,7 @@ run_broker() {
     -p "LoadCredentialEncrypted=developer-app-key:$encrypted" "$node" "$dest/broker-service.mjs" "$@"
 }
 run_broker "ai-box-broker-deploy-$suffix" "$tmp/dummy.cred" --self-test "$port"
+run_broker "ai-box-broker-comm-$suffix" "$tmp/dummy.cred" --self-test-comm
 positive_probe || fail 'Loopback listener became unavailable; denial proof inconclusive.'
 printf '%s\n' 'PASS: Root-owned broker service smoke test and controlled network denial completed.'
 if [[ "$mode" == --prepare ]]; then

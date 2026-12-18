@@ -1,9 +1,12 @@
 // One-shot trusted service entrypoint, installed only into a root-owned directory.
-import { accessSync, constants, lstatSync, readFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
+import { postAssignedComment, readAssignedDiscussion } from './communication-broker.mjs';
 
 const dummy = 'AI-BOX-BROKER-DEPLOYMENT-DUMMY';
 function checkIdentity() {
@@ -44,9 +47,62 @@ export function probeDenied(port) {
   });
 }
 
+async function runDummyCommGate() {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const now = Date.now();
+  const dir = mkdtempSync(join(tmpdir(), 'pma-comm-gate-'));
+  const stateFile = join(dir, 'state.json');
+  const dummyToken = 'ghs_DUMMY_COMM_GATE_TOKEN_NOT_REAL';
+  const mockReq = async (method, path) => {
+    if (path === '/app') return { id: 6264319, slug: 'morville-agent-developer', owner: { login: 'Morville-Studios', type: 'Organization' } };
+    if (path === '/repos/Morville-Studios/project-manager-agent/installation')
+      return { id: 194305360, app_id: 6264319, account: { login: 'Morville-Studios', type: 'Organization' }, repository_selection: 'selected', suspended_at: null };
+    if (path === '/app/installations/194305360/access_tokens')
+      return { token: dummyToken, expires_at: new Date(now + 3600_000).toISOString(), permissions: { pull_requests: 'write', metadata: 'read' } };
+    if (path === '/installation/repositories?per_page=2')
+      return { total_count: 1, repositories: [{ id: 1499961954, full_name: 'Morville-Studios/project-manager-agent' }] };
+    if (method === 'POST' && path === '/repos/Morville-Studios/project-manager-agent/issues/41/comments')
+      return { id: 9001 };
+    if (method === 'DELETE' && path === '/installation/token') return null;
+    throw new Error('Unexpected mock path');
+  };
+  try {
+    let rejected = false;
+    try {
+      await readAssignedDiscussion(pem, { caller: { role: 'developer' }, assignment: { issueNumber: 41, assignedAgent: 'qa' } }, mockReq, now);
+    } catch (e) { rejected = e instanceof BrokerError; }
+    if (!rejected) throw new Error('Unassigned caller was not rejected.');
+
+    rejected = false;
+    try {
+      await postAssignedComment(pem, {
+        caller: { role: 'developer' }, assignment: { issueNumber: 41, assignedAgent: 'developer' },
+        body: 'Leak ' + dummyToken, idempotencyKey: 'gate-secret-1', stateFile
+      }, mockReq, now);
+    } catch (e) { rejected = e instanceof BrokerError; }
+    if (!rejected) throw new Error('Secret pattern was not rejected.');
+
+    const posted = await postAssignedComment(pem, {
+      caller: { role: 'developer' }, assignment: { issueNumber: 41, assignedAgent: 'developer' },
+      pinnedIssues: [41], body: 'Dummy gate verification.', idempotencyKey: 'gate-post-1', stateFile
+    }, mockReq, now);
+    if (posted.commentId !== 9001 || !posted.tokenRevoked || posted.replayed) throw new Error('Unexpected post gate result.');
+
+    const replay = await postAssignedComment(pem, {
+      caller: { role: 'developer' }, assignment: { issueNumber: 41, assignedAgent: 'developer' },
+      pinnedIssues: [41], body: 'Dummy gate verification.', idempotencyKey: 'gate-post-1', stateFile
+    }, mockReq, now);
+    if (!replay.replayed || replay.commentId !== 9001) throw new Error('Idempotent replay check failed.');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const [mode, port, ...extra] = process.argv.slice(2);
-  if (extra.length || (mode !== '--self-test' && mode !== '--verify-read-only') || (mode === '--verify-read-only' && port !== undefined))
+  if (extra.length || (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only') ||
+      (mode !== '--self-test' && port !== undefined))
     throw new Error('Invalid service mode.');
   checkIdentity();
   const key = readCredential();
@@ -55,6 +111,10 @@ async function main() {
       if (!key.equals(Buffer.from(dummy))) throw new Error('Wrong dummy credential.');
       await probeDenied(Number(port));
       console.log('PASS: Broker Node service identity, dummy credential, host-key denial and unrelated loopback denial.');
+    } else if (mode === '--self-test-comm') {
+      if (!key.equals(Buffer.from(dummy))) throw new Error('Wrong dummy credential.');
+      await runDummyCommGate();
+      console.log('PASS: Communication broker dummy gate (identity, assignment binding, secret rejection, idempotency, mock token revocation).');
     } else {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const receipt = await verifyDeveloperInstallation(key);
