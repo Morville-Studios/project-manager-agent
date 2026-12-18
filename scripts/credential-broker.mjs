@@ -2,17 +2,20 @@
 // Live deployment is gated on independent authorization and a reviewed service identity.
 import { createPrivateKey, sign } from 'node:crypto';
 
-const appId = 6264319;
-const appSlug = 'morville-agent-developer';
-const org = 'Morville-Studios';
-const repo = org + '/project-manager-agent';
-const repoId = 1499961954;
+export const brokerConfig = Object.freeze({
+  appId: 6264319,
+  appSlug: 'morville-agent-developer',
+  org: 'Morville-Studios',
+  repo: 'Morville-Studios/project-manager-agent',
+  repoId: 1499961954
+});
+const { appId, appSlug, org, repo, repoId } = brokerConfig;
 const endpoint = 'https://api.github.com';
 const apiVersion = '2022-11-28';
 const tokenPattern = /^ghs_[A-Za-z0-9_.-]{10,16000}$/;
 const permissions = Object.freeze({ issues: 'read' });
 export class BrokerError extends Error {}
-function deny(reason) { throw new BrokerError(reason); }
+export function deny(reason) { throw new BrokerError(reason); }
 
 function appJwt(pem, now) {
   try {
@@ -30,7 +33,7 @@ function appJwt(pem, now) {
  * @typedef {(method: 'GET' | 'POST' | 'DELETE', path: string, credential: string, body?: unknown) => Promise<any>} BrokerRequest
  */
 
-async function githubRequest(method, path, credential, body) {
+export async function githubRequest(method, path, credential, body) {
   // Internal fixed-path API only. No user/model supplied URL or arbitrary proxy.
   if (!/^\/(?:app|repos\/Morville-Studios\/project-manager-agent|installation)(?:\/|$)/.test(path))
     deny('Unexpected broker endpoint.');
@@ -70,19 +73,61 @@ function verifyInstallation(installation) {
     deny('Unexpected, suspended, or unrestricted App installation.');
   return installation.id;
 }
-function verifyTokenResponse(result, now) {
+function verifyTokenResponse(result, now, expectedPermissions) {
   const expires = typeof result?.expires_at === 'string' ? Date.parse(result.expires_at) : NaN;
   if (!Number.isFinite(expires) || expires <= now || expires > now + 65 * 60 * 1000)
     deny('Unexpected installation token expiry.');
   const p = result?.permissions;
-  if (!p || p.issues !== 'read' || p.metadata !== 'read' ||
-      Object.keys(p).some(k => !['issues', 'metadata'].includes(k)))
-    deny('Installation token permission scope is not read-only and exact.');
+  const expectedKeys = Object.keys(expectedPermissions);
+  if (!p || expectedKeys.some(k => p[k] !== expectedPermissions[k]) ||
+      Object.keys(p).some(k => !expectedKeys.includes(k)))
+    deny('Installation token permission scope is not exact.');
 }
 function verifyRepositories(result) {
   if (result?.total_count !== 1 || result.repositories?.length !== 1 ||
       result.repositories[0].id !== repoId || result.repositories[0].full_name !== repo)
     deny('Installation token repository scope is not exact.');
+}
+
+/**
+ * Mints a single-repository, exact-permission installation token and verifies its scope.
+ * Never returns the token outside the trusted broker module.
+ *
+ * @param {string | Buffer} key
+ * @param {Record<string, 'read' | 'write'>} requestedPermissions
+ * @param {Record<string, 'read' | 'write'>} expectedPermissions
+ * @param {BrokerRequest} [request]
+ * @param {number} [now]
+ */
+export async function mintVerifiedToken(key, requestedPermissions, expectedPermissions, request = githubRequest, now = Date.now()) {
+  const jwt = appJwt(key, now);
+  verifyApp(await request('GET', '/app', jwt));
+  const installationId = verifyInstallation(await request('GET', '/repos/' + repo + '/installation', jwt));
+  const minted = await request('POST', '/app/installations/' + installationId + '/access_tokens', jwt,
+    { repository_ids: [repoId], permissions: requestedPermissions });
+  if (typeof minted?.token !== 'string' || !tokenPattern.test(minted.token)) deny('No recognizable installation token response.');
+  const token = minted.token;
+  try {
+    verifyTokenResponse(minted, now, expectedPermissions);
+    verifyRepositories(await request('GET', '/installation/repositories?per_page=2', token));
+    return { token, installationId };
+  } catch (error) {
+    let revocationFailed = false;
+    try { await revokeToken(token, request); }
+    catch { revocationFailed = true; }
+    if (revocationFailed) {
+      deny('Installation token revocation failed; treat token as live until expiry and escalate.');
+    }
+    throw error;
+  }
+}
+
+/**
+ * @param {string} token
+ * @param {BrokerRequest} [request]
+ */
+export async function revokeToken(token, request = githubRequest) {
+  await request('DELETE', '/installation/token', token);
 }
 
 /**
@@ -99,23 +144,16 @@ export async function verifyDeveloperInstallation(key, request = githubRequest, 
   let result;
   let failure;
   try {
-    const jwt = appJwt(key, now);
-    verifyApp(await request('GET', '/app', jwt));
-    const installationId = verifyInstallation(await request('GET', '/repos/' + repo + '/installation', jwt));
-    const minted = await request('POST', '/app/installations/' + installationId + '/access_tokens', jwt,
-      { repository_ids: [repoId], permissions });
-    if (typeof minted?.token !== 'string' || !tokenPattern.test(minted.token)) deny('No recognizable installation token response.');
+    const minted = await mintVerifiedToken(key, permissions, { issues: 'read', metadata: 'read' }, request, now);
     token = minted.token;
-    verifyTokenResponse(minted, now);
-    verifyRepositories(await request('GET', '/installation/repositories?per_page=2', token));
     const issue = await request('GET', '/repos/' + repo + '/issues/24', token);
     if (issue?.id !== 7081846613 || issue.number !== 24 || issue.pull_request) deny('Unexpected read-only pilot issue response.');
-    result = { appId, installationId, repoId, issue: 24, tokenRevoked: true };
+    result = { appId, installationId: minted.installationId, repoId, issue: 24, tokenRevoked: true };
   } catch (error) {
     failure = error instanceof BrokerError ? error : new BrokerError('Credential broker verification failed; inspect trusted service status.');
   } finally {
     if (token) {
-      try { await request('DELETE', '/installation/token', token); }
+      try { await revokeToken(token, request); }
       catch { failure = new BrokerError('Installation token revocation failed; treat token as live until expiry and escalate.'); }
       token = undefined;
     }

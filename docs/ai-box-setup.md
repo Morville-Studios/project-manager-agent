@@ -253,3 +253,18 @@ Observed failures from AI-BOX bootstrap (`#31`) are separated below from anticip
     - **Diagnostic steps**: Check `sudo ls -la /etc/credstore.encrypted/project-manager-agent/`.
     - **Resolution**: Do not bypass the no-overwrite guard arbitrarily. Follow the staged replacement procedure in [credential-rotation.md](security/credential-rotation.md).
     - **Expected result**: Replacement credential is verified before retiring the working credential (routine) or after immediate revocation (emergency).
+
+## Bounded communication-only broker (issue #41, GOV-008)
+
+Status: **dummy-first implementation and automated security gates (`#41`); live write-comment verification remains separately gated**.
+
+`scripts/communication-broker.mjs` implements deterministic, bounded issue/PR discussion reads (`readAssignedDiscussion`, minting `{ issues: 'read' }`) and attributable conversation comments (`postAssignedComment`, reusing the existing `morville-agent-developer` `Pull requests: Write` ceiling by minting `{ pull_requests: 'write' }` only, without expanding `Issues` or `Contents` permissions). Every operation:
+- Enforces trusted-service `trustedPolicy` (`callerRole`, `expectedAssignedAgent`, mandatory `pinnedIssues`, protected `0700`/`0600` `stateFile`, `cooldownMs`, `now`) rather than trusting worker-supplied authority.
+- Enforces bounded pagination (`maxPages <= 2`, `per_page=50`), payload size/character limits, and outbound secret-pattern rejection (`gh*`, PEM keys, JWTs, dummy/credential markers).
+- Serializes durable idempotency claims (`status: 'claimed'` -> `'posted'` / `'uncertain'`, bound by `payloadHash`) and per-issue rate-limit cooldowns **before** minting or calling GitHub; uncertain outcomes fail closed and require `reconcileUncertainComment` (verifying `morville-agent-developer[bot]` authorship and exact `payloadHash`, retaining `uncertain` on inconclusive absence) rather than blind retries.
+- Frames read GitHub content as untrusted data (`untrustedData: true`) and revokes every minted token (`DELETE /installation/token`), escalating any revocation failure.
+
+### Dummy gate and future live comment gate
+
+- **Dummy verification**: `scripts/broker-service.mjs --self-test-comm` (invoked by `npm run setup:broker-deploy` after `--self-test`) exercises unassigned-caller rejection, positive bounded read, secret-pattern rejection, durable idempotency, replay protection, and exact mock mint/revoke counts inside the `DynamicUser=yes` sandbox with dummy credentials only.
+- **Future one-time live comment gate (not yet authorized)**: Before enabling routine Phase 2 comments, a separate owner-approved increment must add an explicit `--verify-comment` gate pinned to a single test issue, confirming one `[developer]` comment is posted by `morville-agent-developer[bot]` and the token is revoked. No real write token, branch write, or autonomous execution is authorized by `#41`.
