@@ -254,6 +254,32 @@ export function clearRevocationEscalation(stateFile, attestation) {
 }
 
 /**
+ * Explicit owner-operated recovery to clear an inconclusive 'uncertain' claim (e.g., after an HTTP 403
+ * permission rejection where the owner has verified no comment landed on GitHub).
+ *
+ * @param {string} stateFile
+ * @param {{ ownerConfirmed: boolean, issueNumber: number, idempotencyKey: string, now?: number }} attestation
+ */
+export function clearInconclusiveClaim(stateFile, attestation) {
+  if (!attestation || attestation.ownerConfirmed !== true)
+    deny('Explicit ownerConfirmed=true is required to clear an inconclusive claim.');
+  const issueNumber = attestation.issueNumber;
+  const idempotencyKey = validateIdempotencyKey(attestation.idempotencyKey);
+  const now = attestation.now ?? Date.now();
+  return withStateLock(stateFile, (state, save) => {
+    assertNoActiveEscalationOrLease(state);
+    const existing = state.claims[idempotencyKey];
+    if (!existing || existing.issueNumber !== issueNumber)
+      deny('No matching claim found to clear.');
+    if (existing.status !== 'uncertain')
+      deny('Only uncertain claims can be cleared (current status: ' + existing.status + ').');
+    delete state.claims[idempotencyKey];
+    save(state);
+    return { cleared: true, issueNumber, idempotencyKey };
+  }, now);
+}
+
+/**
  * Exclusive owner-operated crash-recovery helper (must not run concurrently with any active broker unit).
  * Never steals locks based on age alone; requires explicit ownerConfirmed=true and verifies lock PID is dead (ESRCH)
  * if forceClearLock is requested. Transitions leftover 'claimed' entries to 'uncertain' and escalates any
@@ -413,6 +439,7 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
 
 /**
  * Posts one attributable conversation comment on a trusted pinned/assigned issue or PR.
+ * Mints an exact-scope { issues: 'write' } token (never Contents: Write or Pull requests: Write).
  * Persists fail-closed token lifecycle lease and claim BEFORE minting; clears lease only after verified revocation.
  *
  * @param {string | Buffer} key
@@ -481,8 +508,8 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
   try {
     const minted = await mintVerifiedToken(
       key,
-      { pull_requests: 'write' },
-      { pull_requests: 'write', metadata: 'read' },
+      { issues: 'write' },
+      { issues: 'write', metadata: 'read' },
       request,
       now
     );

@@ -98,8 +98,8 @@ async function runDummyCommGate(stateFile) {
       return { id: 194305360, app_id: 6264319, account: { login: 'Morville-Studios', type: 'Organization' }, repository_selection: 'selected', suspended_at: null };
     if (path === '/app/installations/194305360/access_tokens') {
       mintCount++;
-      const perms = body?.permissions?.pull_requests === 'write'
-        ? { pull_requests: 'write', metadata: 'read' }
+      const perms = body?.permissions?.issues === 'write'
+        ? { issues: 'write', metadata: 'read' }
         : { issues: 'read', metadata: 'read' };
       return { token: dummyToken, expires_at: new Date(now + 3600_000).toISOString(), permissions: perms };
     }

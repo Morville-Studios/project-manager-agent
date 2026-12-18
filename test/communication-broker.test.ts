@@ -5,6 +5,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  clearInconclusiveClaim,
   clearRevocationEscalation,
   liveCommentGateConfig,
   postAssignedComment,
@@ -31,8 +32,8 @@ function createMockGitHub(overrides: Record<string, unknown> = {}) {
     'POST /app/installations/194305360/access_tokens': (_m: string, _p: string, _c: string, body: any) => ({
       token: dummyToken,
       expires_at: new Date(now + 3600_000).toISOString(),
-      permissions: body.permissions.pull_requests === 'write'
-        ? { pull_requests: 'write', metadata: 'read' }
+      permissions: body.permissions.issues === 'write'
+        ? { issues: 'write', metadata: 'read' }
         : { issues: 'read', metadata: 'read' }
     }),
     'GET /installation/repositories?per_page=2': {
@@ -154,7 +155,7 @@ test('postAssignedComment requires mandatory created.user matching immutable bot
   }
 });
 
-test('postAssignedComment reuses pull_requests:write ceiling, serializes idempotency, and blocks payload mismatch', async () => {
+test('postAssignedComment uses issues:write ceiling, serializes idempotency, and blocks payload mismatch', async () => {
   await withTempState(async stateFile => {
     const { request, calls } = createMockGitHub();
     const policy = basePolicy(stateFile);
@@ -164,7 +165,7 @@ test('postAssignedComment reuses pull_requests:write ceiling, serializes idempot
     assert.equal(first.commentId, 555);
     assert.equal(first.replayed, false);
     assert.equal(first.tokenRevoked, true);
-    assert.deepEqual(calls[2].body, { repository_ids: [1499961954], permissions: { pull_requests: 'write' } });
+    assert.deepEqual(calls[2].body, { repository_ids: [1499961954], permissions: { issues: 'write' } });
     assert.match(calls[4].body.body, /^\[developer\] Automated communication gate verified\./);
     assert.match(calls[4].body.body, /<!-- pma-idempotency:issue-41-step-1 -->/);
     assert.equal(calls.at(-1)?.method, 'DELETE');
@@ -389,7 +390,7 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
       'POST /app/installations/194305360/access_tokens': {
         token: dummyToken,
         expires_at: new Date(gateNow + 3600_000).toISOString(),
-        permissions: { pull_requests: 'write', metadata: 'read' }
+        permissions: { issues: 'write', metadata: 'read' }
       }
     });
     const gateRes = await postAssignedComment(key, gatePolicy, liveCommentGateConfig, gateMock.request);
@@ -397,5 +398,22 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
     assert.equal(gateRes.commentId, 888);
     assert.equal(gateRes.botUserId, 370236166);
     assert.equal(gateRes.tokenRevoked, true);
+  });
+
+  await withTempState(async stateFile => {
+    const policy = basePolicy(stateFile);
+    const forbiddenMock = createMockGitHub({
+      [`POST /repos/${repo}/issues/41/comments`]: new Error('HTTP 403')
+    });
+    await assert.rejects(() => postAssignedComment(key, policy, {
+      issueNumber: 41, body: 'Rejected 403', idempotencyKey: 'k-403-claim-1'
+    }, forbiddenMock.request), /reconcile/);
+    assert.throws(() => clearInconclusiveClaim(stateFile, {
+      ownerConfirmed: false, issueNumber: 41, idempotencyKey: 'k-403-claim-1'
+    }), /ownerConfirmed=true/);
+    const cleared = clearInconclusiveClaim(stateFile, {
+      ownerConfirmed: true, issueNumber: 41, idempotencyKey: 'k-403-claim-1', now: now + 1000
+    });
+    assert.equal(cleared.cleared, true);
   });
 });
