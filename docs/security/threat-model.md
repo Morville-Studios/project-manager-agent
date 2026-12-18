@@ -81,7 +81,7 @@ All material architecture and security decisions must be recorded in version-con
 
 ## Decision SEC-002 — Independent passkey authorization
 
-Status: owner-approved policy; implementation pending. Related threats: T01, T05, T08, T11.
+Status: owner-approved policy; detailed architecture proposal in [SEC-002.md](../architecture/decisions/SEC-002.md) (issue #37, implementation pending). Related threats: T01, T05, T08, T11.
 
 Sensitive operations require independent owner approval through a separate authorization page using passkeys with user verification. Bind each approval to the exact operation and immutable scope/revision; reject replay, expiry and unauthorized identity. Chat instructions and project status are not authorization. Prefer phishing-resistant authentication over passwords or chat confirmation. Passkeys alone do not prove a particular physical device (synced credentials are possible); registered-device binding, enrollment, recovery and revocation design remain open. Test unauthorized, modified, replayed and expired requests and recovery before activation.
 
