@@ -11,7 +11,7 @@ const endpoint = 'https://api.github.com';
 const apiVersion = '2022-11-28';
 const tokenPattern = /^ghs_[A-Za-z0-9_.-]{10,16000}$/;
 const permissions = { issues: 'read' } as const;
-class BrokerError extends Error {}
+export class BrokerError extends Error {}
 function deny(reason: string): never { throw new BrokerError(reason); }
 
 function appJwt(pem: string | Buffer, now: number) {
