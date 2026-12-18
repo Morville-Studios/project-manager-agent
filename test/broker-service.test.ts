@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
-import { probeDenied } from '../scripts/broker-service.ts';
+import { probeDenied } from '../scripts/broker-service.mjs';
 
 test('network probe fails when forbidden loopback is actually reachable', async () => {
   const server = createServer(socket => socket.end());

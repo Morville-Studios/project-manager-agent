@@ -10,25 +10,27 @@ const repoId = 1499961954;
 const endpoint = 'https://api.github.com';
 const apiVersion = '2022-11-28';
 const tokenPattern = /^ghs_[A-Za-z0-9_.-]{10,16000}$/;
-const permissions = { issues: 'read' } as const;
+const permissions = Object.freeze({ issues: 'read' });
 export class BrokerError extends Error {}
-function deny(reason: string): never { throw new BrokerError(reason); }
+function deny(reason) { throw new BrokerError(reason); }
 
-function appJwt(pem: string | Buffer, now: number) {
+function appJwt(pem, now) {
   try {
     const key = createPrivateKey(pem);
     if (key.asymmetricKeyType !== 'rsa' || (key.asymmetricKeyDetails?.modulusLength ?? 0) < 2048)
       deny('Developer App signing key must be RSA with at least 2048 bits.');
     const seconds = Math.floor(now / 1000);
-    const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
     const input = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode({ iat: seconds - 60, exp: seconds + 540, iss: String(appId) });
     return input + '.' + sign('RSA-SHA256', Buffer.from(input), key).toString('base64url');
   } catch (error) { if (error instanceof BrokerError) throw error; deny('Developer App signing key could not be loaded.'); }
 }
 
-export type BrokerRequest = (method: 'GET' | 'POST' | 'DELETE', path: string, credential: string, body?: unknown) => Promise<any>;
+/**
+ * @typedef {(method: 'GET' | 'POST' | 'DELETE', path: string, credential: string, body?: unknown) => Promise<any>} BrokerRequest
+ */
 
-async function githubRequest(method: 'GET' | 'POST' | 'DELETE', path: string, credential: string, body?: unknown) {
+async function githubRequest(method, path, credential, body) {
   // Internal fixed-path API only. No user/model supplied URL or arbitrary proxy.
   if (!/^\/(?:app|repos\/Morville-Studios\/project-manager-agent|installation)(?:\/|$)/.test(path))
     deny('Unexpected broker endpoint.');
@@ -44,7 +46,7 @@ async function githubRequest(method: 'GET' | 'POST' | 'DELETE', path: string, cr
   if (!response.body) deny('Missing broker response.');
   const reader = response.body.getReader();
   let size = 0;
-  const chunks: Buffer[] = [];
+  const chunks = [];
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -57,18 +59,18 @@ async function githubRequest(method: 'GET' | 'POST' | 'DELETE', path: string, cr
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-function verifyApp(app: any) {
+function verifyApp(app) {
   if (app?.id !== appId || app.slug !== appSlug || app.owner?.login !== org || app.owner?.type !== 'Organization')
     deny('Unexpected GitHub App identity or owner.');
 }
-function verifyInstallation(installation: any) {
+function verifyInstallation(installation) {
   if (!Number.isSafeInteger(installation?.id) || installation.id <= 0 || installation.app_id !== appId ||
       installation.account?.login !== org || installation.account?.type !== 'Organization' ||
       installation.repository_selection !== 'selected' || installation.suspended_at !== null)
     deny('Unexpected, suspended, or unrestricted App installation.');
-  return installation.id as number;
+  return installation.id;
 }
-function verifyTokenResponse(result: any, now: number) {
+function verifyTokenResponse(result, now) {
   const expires = typeof result?.expires_at === 'string' ? Date.parse(result.expires_at) : NaN;
   if (!Number.isFinite(expires) || expires <= now || expires > now + 65 * 60 * 1000)
     deny('Unexpected installation token expiry.');
@@ -77,7 +79,7 @@ function verifyTokenResponse(result: any, now: number) {
       Object.keys(p).some(k => !['issues', 'metadata'].includes(k)))
     deny('Installation token permission scope is not read-only and exact.');
 }
-function verifyRepositories(result: any) {
+function verifyRepositories(result) {
   if (result?.total_count !== 1 || result.repositories?.length !== 1 ||
       result.repositories[0].id !== repoId || result.repositories[0].full_name !== repo)
     deny('Installation token repository scope is not exact.');
@@ -87,11 +89,15 @@ function verifyRepositories(result: any) {
  * First live activation will verify a fixed public issue using a short-lived read-only token.
  * No token or JWT is returned. The caller must be a trusted service, not an AI worker.
  * Real keys and live service deployment are not authorized by this module.
+ *
+ * @param {string | Buffer} key
+ * @param {BrokerRequest} [request]
+ * @param {number} [now]
  */
-export async function verifyDeveloperInstallation(key: string | Buffer, request: BrokerRequest = githubRequest, now = Date.now()) {
-  let token: string | undefined;
-  let result: { appId: number; installationId: number; repoId: number; issue: number; tokenRevoked: true } | undefined;
-  let failure: BrokerError | undefined;
+export async function verifyDeveloperInstallation(key, request = githubRequest, now = Date.now()) {
+  let token;
+  let result;
+  let failure;
   try {
     const jwt = appJwt(key, now);
     verifyApp(await request('GET', '/app', jwt));

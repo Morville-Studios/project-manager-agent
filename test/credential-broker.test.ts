@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { verifyDeveloperInstallation, type BrokerRequest } from '../scripts/credential-broker.ts';
+import { verifyDeveloperInstallation, type BrokerRequest } from '../scripts/credential-broker.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const key = privateKey.export({ type: 'pkcs8', format: 'pem' });

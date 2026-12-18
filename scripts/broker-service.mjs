@@ -3,7 +3,7 @@ import { accessSync, constants, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
-import { BrokerError, verifyDeveloperInstallation } from './credential-broker.ts';
+import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
 
 const dummy = 'AI-BOX-BROKER-DEPLOYMENT-DUMMY';
 function checkIdentity() {
@@ -28,13 +28,14 @@ function readCredential() {
   return readFileSync(path);
 }
 
-export function probeDenied(port: number): Promise<void> {
+/** @param {number} port */
+export function probeDenied(port) {
   if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid probe port.');
   return new Promise((resolve, reject) => {
     const socket = createConnection({ host: '127.0.0.1', port });
     const timer = setTimeout(() => { socket.destroy(); resolve(); }, 2000);
     socket.once('connect', () => { clearTimeout(timer); socket.destroy(); reject(new Error('Forbidden loopback connection succeeded.')); });
-    socket.once('error', (error: NodeJS.ErrnoException) => {
+    socket.once('error', error => {
       clearTimeout(timer);
       socket.destroy();
       if (error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'ETIMEDOUT') resolve();
