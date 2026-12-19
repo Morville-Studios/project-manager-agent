@@ -507,6 +507,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
   const preflight = withStateLock(stateFile, (state, save) => {
     assertNoActiveEscalationOrLease(state);
 
+    let fromRetry = false;
     const existing = state.claims[idempotencyKey];
     if (existing) {
       if (existing.issueNumber !== issueNumber) deny('Idempotency key already bound to a different issue.');
@@ -516,10 +517,12 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
       }
       if (existing.status === 'retry_authorized' && existing.retriesRemaining === 1 &&
           issueNumber === liveCommentGateConfig.issueNumber && idempotencyKey === liveCommentGateConfig.idempotencyKey) {
-        // Consume the single bounded retry authorization.
+        fromRetry = true;
       } else {
         deny('Comment idempotency key is in ' + existing.status + ' state; reconcile before retrying.');
       }
+    } else if (state.auditHistory.some(e => e?.type === 'rejected_403_attempt' && e.idempotencyKey === idempotencyKey)) {
+      deny('Idempotency key has exhausted its bounded retry.');
     }
 
     for (const [otherKey, claim] of Object.entries(state.claims)) {
@@ -534,7 +537,15 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
     );
     if (now - lastActivity < cooldownMs) deny('Comment rate limit cooldown active for issue #' + issueNumber + '.');
 
-    state.claims[idempotencyKey] = { status: 'claimed', issueNumber, role, payloadHash, createdAt: now, updatedAt: now };
+    state.claims[idempotencyKey] = {
+      status: 'claimed',
+      issueNumber,
+      role,
+      payloadHash,
+      ...(fromRetry ? { retryConsumed: true, retriesRemaining: 0 } : {}),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
     state.lastReservedAtByIssue[String(issueNumber)] = now;
     state.activeTokenLease = { operation: 'post_comment', issueNumber, idempotencyKey, startedAt: now };
     save(state);
@@ -610,7 +621,13 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
         claim.status = 'uncertain';
         claim.updatedAt = now;
       } else if (!postAttempted) {
-        delete state.claims[idempotencyKey];
+        if (claim.retryConsumed) {
+          claim.status = 'retry_exhausted';
+          claim.retriesRemaining = 0;
+          claim.updatedAt = now;
+        } else {
+          delete state.claims[idempotencyKey];
+        }
       }
       save(state);
     }, now);

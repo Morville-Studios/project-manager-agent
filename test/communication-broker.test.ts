@@ -475,4 +475,35 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
     assert.equal(replayed.replayed, true);
     assert.equal(replayed.commentId, 888);
   });
+
+  await withTempState(async stateFile => {
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [liveCommentGateConfig.issueNumber] };
+    const forbiddenMock = createMockGitHub({
+      [`POST /repos/${repo}/issues/43/comments`]: new Error('HTTP 403')
+    });
+    await assert.rejects(() => postAssignedComment(key, policy, liveCommentGateConfig, forbiddenMock.request), /reconcile/);
+
+    const emptyMock = createMockGitHub({
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: []
+    });
+    await recoverGate43AfterHttp403(key, { ...policy, now: now + 1000 }, {
+      ownerAttestedDefinitive403: true
+    }, emptyMock.request);
+
+    // Bounded retry fails at mint (!postAttempted): claim must be preserved as retry_exhausted, not deleted
+    const mintFailMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': new Error('mint timeout')
+    });
+    await assert.rejects(() => postAssignedComment(key, { ...policy, now: now + 60_000 }, liveCommentGateConfig, mintFailMock.request), /reconcile uncertain state/);
+    const afterMintFail = JSON.parse(readFileSync(stateFile, 'utf8'));
+    assert.equal(afterMintFail.claims[liveCommentGateConfig.idempotencyKey].status, 'retry_exhausted');
+    assert.equal(afterMintFail.claims[liveCommentGateConfig.idempotencyKey].retriesRemaining, 0);
+
+    // Owner clears lease/escalation after expiry, then third post attempt must still fail closed
+    recoverStateAfterCrash(stateFile, { ownerConfirmed: true, now: now + 61_000 });
+    clearRevocationEscalation(stateFile, {
+      ownerConfirmed: true, reason: 'token_expired_65m', confirmedAt: now + 126 * 60 * 1000
+    });
+    await assert.rejects(() => postAssignedComment(key, { ...policy, now: now + 127 * 60 * 1000 }, liveCommentGateConfig, createMockGitHub().request), /retry_exhausted/);
+  });
 });
