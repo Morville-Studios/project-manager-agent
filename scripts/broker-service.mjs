@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
-import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion } from './communication-broker.mjs';
+import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion, recoverGate43AfterHttp403 } from './communication-broker.mjs';
 
 function assertCleanEnvironment() {
   for (const name of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
@@ -162,7 +162,7 @@ async function runDummyCommGate(stateFile) {
 async function main() {
   const [mode, port, ...extra] = process.argv.slice(2);
   if (extra.length ||
-      (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' && mode !== '--verify-comment') ||
+      (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' && mode !== '--verify-comment' && mode !== '--recover-comment-43') ||
       (mode !== '--self-test' && port !== undefined))
     throw new Error('Invalid service mode.');
   checkIdentity();
@@ -182,6 +182,12 @@ async function main() {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const receipt = await verifyDeveloperInstallation(key);
       console.log('PASS: Developer App read-only verification; sanitized receipt: ' + JSON.stringify(receipt));
+    } else if (mode === '--recover-comment-43') {
+      if (key.equals(Buffer.from(dummy))) throw new Error('Real recovery cannot use dummy credential.');
+      const stateFile = resolveProtectedStateFile(mode);
+      const trustedPolicy = buildTrustedServicePolicy([liveCommentGateConfig.issueNumber], stateFile);
+      const receipt = await recoverGate43AfterHttp403(key, trustedPolicy, { ownerAttestedDefinitive403: true });
+      console.log('PASS: Owner-operated #43 403 recovery; sanitized receipt: ' + JSON.stringify(receipt));
     } else {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const stateFile = resolveProtectedStateFile(mode);
