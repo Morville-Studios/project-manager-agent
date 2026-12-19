@@ -13,6 +13,7 @@
     "setup:broker-deploy": "bash scripts/broker-deploy.sh --prepare",
     "setup:broker-live": "bash scripts/broker-deploy.sh --verify",
     "setup:broker-comment": "bash scripts/broker-deploy.sh --verify-comment",
+    "setup:broker-recover-43": "bash scripts/broker-deploy.sh --recover-comment-43",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"
   }

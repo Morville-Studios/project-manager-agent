@@ -117,6 +117,7 @@ function boundText(value, maxLen) {
 function emptyState() {
   return {
     claims: {},
+    auditHistory: [],
     lastPostedAtByIssue: {},
     lastReservedAtByIssue: {},
     activeTokenLease: null,
@@ -129,6 +130,7 @@ function normalizeState(parsed) {
     deny('Durable idempotency state is malformed.');
   return {
     claims: parsed.claims,
+    auditHistory: Array.isArray(parsed.auditHistory) ? parsed.auditHistory : [],
     lastPostedAtByIssue: parsed.lastPostedAtByIssue,
     lastReservedAtByIssue: parsed.lastReservedAtByIssue ?? {},
     activeTokenLease: parsed.activeTokenLease ?? null,
@@ -251,6 +253,80 @@ export function clearRevocationEscalation(stateFile, attestation) {
     save(state);
     return { cleared: hadEscalation, reason: attestation.reason };
   }, confirmedAt);
+}
+
+/**
+ * Fixed one-time owner-operated recovery for the #43 HTTP 403 gate failure.
+ * Pinned exclusively to issue #43 and liveCommentGateConfig; requires no active lease/escalation,
+ * independently checks GitHub for an existing exact bot comment, requires explicit owner attestation
+ * of definitive 403 rejection, preserves the prior claim in auditHistory, and permits at most one retry.
+ *
+ * @param {string | Buffer} key
+ * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile: string, now?: number }} trustedPolicy
+ * @param {{ ownerAttestedDefinitive403: boolean }} attestation
+ * @param {import('./credential-broker.mjs').BrokerRequest} [request]
+ */
+export async function recoverGate43AfterHttp403(key, trustedPolicy, attestation, request = githubRequest) {
+  if (!attestation || attestation.ownerAttestedDefinitive403 !== true)
+    deny('Explicit ownerAttestedDefinitive403=true attestation is required.');
+  if (!trustedPolicy || !Array.isArray(trustedPolicy.pinnedIssues) ||
+      trustedPolicy.pinnedIssues.length !== 1 || trustedPolicy.pinnedIssues[0] !== liveCommentGateConfig.issueNumber)
+    deny('Recovery gate is pinned exclusively to issue #' + liveCommentGateConfig.issueNumber + '.');
+
+  const { stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, { issueNumber: liveCommentGateConfig.issueNumber });
+  const expectedPayload = formatCommentPayload('developer', liveCommentGateConfig.body, liveCommentGateConfig.idempotencyKey);
+  const expectedHash = sha256Hex(expectedPayload);
+
+  withStateLock(stateFile, state => {
+    assertNoActiveEscalationOrLease(state);
+    if (state.auditHistory.some(e => e?.type === 'rejected_403_attempt' && e.idempotencyKey === liveCommentGateConfig.idempotencyKey))
+      deny('One-time #43 recovery has already been used; no further retries permitted.');
+    const existing = state.claims[liveCommentGateConfig.idempotencyKey];
+    if (!existing || existing.issueNumber !== liveCommentGateConfig.issueNumber || existing.payloadHash !== expectedHash)
+      deny('No matching #43 gate claim found for recovery.');
+    if (existing.status !== 'uncertain')
+      deny('Only uncertain #43 gate claim can be recovered (current status: ' + existing.status + ').');
+  }, now);
+
+  const reconciled = await reconcileUncertainComment(key, trustedPolicy, {
+    issueNumber: liveCommentGateConfig.issueNumber,
+    idempotencyKey: liveCommentGateConfig.idempotencyKey
+  }, request);
+
+  if (reconciled.reconciledStatus === 'posted') {
+    return { recoveredStatus: 'reconciled_posted', commentId: reconciled.commentId, tokenRevoked: true };
+  }
+
+  return withStateLock(stateFile, (state, save) => {
+    assertNoActiveEscalationOrLease(state);
+    if (state.auditHistory.some(e => e?.type === 'rejected_403_attempt' && e.idempotencyKey === liveCommentGateConfig.idempotencyKey))
+      deny('One-time #43 recovery has already been used.');
+    const existing = state.claims[liveCommentGateConfig.idempotencyKey];
+    if (!existing || existing.status !== 'uncertain' || existing.payloadHash !== expectedHash)
+      deny('Gate claim state changed concurrently during recovery.');
+
+    state.auditHistory.push({
+      type: 'rejected_403_attempt',
+      issueNumber: existing.issueNumber,
+      idempotencyKey: liveCommentGateConfig.idempotencyKey,
+      payloadHash: existing.payloadHash,
+      priorStatus: existing.status,
+      priorCreatedAt: existing.createdAt,
+      priorUpdatedAt: existing.updatedAt,
+      recoveredAt: now
+    });
+    state.claims[liveCommentGateConfig.idempotencyKey] = {
+      status: 'retry_authorized',
+      issueNumber: existing.issueNumber,
+      role: existing.role,
+      payloadHash: existing.payloadHash,
+      retriesRemaining: 1,
+      createdAt: existing.createdAt,
+      updatedAt: now
+    };
+    save(state);
+    return { recoveredStatus: 'retry_authorized', retriesRemaining: 1, tokenRevoked: true };
+  }, now);
 }
 
 /**
@@ -413,6 +489,7 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
 
 /**
  * Posts one attributable conversation comment on a trusted pinned/assigned issue or PR.
+ * Mints an exact-scope { issues: 'write' } token (never Contents: Write or Pull requests: Write).
  * Persists fail-closed token lifecycle lease and claim BEFORE minting; clears lease only after verified revocation.
  *
  * @param {string | Buffer} key
@@ -430,6 +507,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
   const preflight = withStateLock(stateFile, (state, save) => {
     assertNoActiveEscalationOrLease(state);
 
+    let fromRetry = false;
     const existing = state.claims[idempotencyKey];
     if (existing) {
       if (existing.issueNumber !== issueNumber) deny('Idempotency key already bound to a different issue.');
@@ -437,7 +515,14 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
       if (existing.status === 'posted') {
         return { replay: true, commentId: existing.commentId ?? null };
       }
-      deny('Comment idempotency key is in ' + existing.status + ' state; reconcile before retrying.');
+      if (existing.status === 'retry_authorized' && existing.retriesRemaining === 1 &&
+          issueNumber === liveCommentGateConfig.issueNumber && idempotencyKey === liveCommentGateConfig.idempotencyKey) {
+        fromRetry = true;
+      } else {
+        deny('Comment idempotency key is in ' + existing.status + ' state; reconcile before retrying.');
+      }
+    } else if (state.auditHistory.some(e => e?.type === 'rejected_403_attempt' && e.idempotencyKey === idempotencyKey)) {
+      deny('Idempotency key has exhausted its bounded retry.');
     }
 
     for (const [otherKey, claim] of Object.entries(state.claims)) {
@@ -452,7 +537,15 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
     );
     if (now - lastActivity < cooldownMs) deny('Comment rate limit cooldown active for issue #' + issueNumber + '.');
 
-    state.claims[idempotencyKey] = { status: 'claimed', issueNumber, role, payloadHash, createdAt: now, updatedAt: now };
+    state.claims[idempotencyKey] = {
+      status: 'claimed',
+      issueNumber,
+      role,
+      payloadHash,
+      ...(fromRetry ? { retryConsumed: true, retriesRemaining: 0 } : {}),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now
+    };
     state.lastReservedAtByIssue[String(issueNumber)] = now;
     state.activeTokenLease = { operation: 'post_comment', issueNumber, idempotencyKey, startedAt: now };
     save(state);
@@ -481,8 +574,8 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
   try {
     const minted = await mintVerifiedToken(
       key,
-      { pull_requests: 'write' },
-      { pull_requests: 'write', metadata: 'read' },
+      { issues: 'write' },
+      { issues: 'write', metadata: 'read' },
       request,
       now
     );
@@ -528,7 +621,13 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
         claim.status = 'uncertain';
         claim.updatedAt = now;
       } else if (!postAttempted) {
-        delete state.claims[idempotencyKey];
+        if (claim.retryConsumed) {
+          claim.status = 'retry_exhausted';
+          claim.retriesRemaining = 0;
+          claim.updatedAt = now;
+        } else {
+          delete state.claims[idempotencyKey];
+        }
       }
       save(state);
     }, now);

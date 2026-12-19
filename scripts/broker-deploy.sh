@@ -5,7 +5,7 @@ export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
 mode="${1:---prepare}"
-[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment ) ]] || fail 'Expected --prepare, --verify, or --verify-comment.'
+[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 ) ]] || fail 'Expected --prepare, --verify, --verify-comment, or --recover-comment-43.'
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
@@ -181,7 +181,19 @@ if ! sudo -n test -f "$credential"; then
   printf '%s\n' 'Encrypted credential provisioned. Retain/remove the downloaded plaintext under owner-controlled recovery policy; never upload or commit it.'
 fi
 [[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
+if [[ "$mode" == --recover-comment-43 ]]; then
+  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is already active.'; fi
+  printf '%s\n' 'This owner-operated recovery checks #43 for an existing bot comment, preserves the prior 403 claim in auditHistory, and authorizes at most one retry.'
+  read -r -p 'Attest that the prior #43 gate run failed with definitive HTTP 403 and no bot comment exists. Type RECOVER-403-ISSUE-43: ' recover_approval
+  [[ "$recover_approval" == RECOVER-403-ISSUE-43 ]] || fail 'Recovery attestation not provided.'
+  sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
+    -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
+    -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --recover-comment-43
+  printf '%s\n' 'PASS: Owner-operated #43 403 recovery complete. Prior claim preserved in auditHistory.'
+  exit 0
+fi
 if [[ "$mode" == --verify-comment ]]; then
+  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is already active.'; fi
   read -r -p 'Confirm separately approved one-time live comment gate on issue #43. Type COMMENT-VERIFY: ' comment_approval
   [[ "$comment_approval" == COMMENT-VERIFY ]] || fail 'Live comment gate not approved.'
   sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \

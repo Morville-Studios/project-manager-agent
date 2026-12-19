@@ -10,6 +10,7 @@ import {
   postAssignedComment,
   readAssignedDiscussion,
   reconcileUncertainComment,
+  recoverGate43AfterHttp403,
   recoverStateAfterCrash
 } from '../scripts/communication-broker.mjs';
 
@@ -31,8 +32,8 @@ function createMockGitHub(overrides: Record<string, unknown> = {}) {
     'POST /app/installations/194305360/access_tokens': (_m: string, _p: string, _c: string, body: any) => ({
       token: dummyToken,
       expires_at: new Date(now + 3600_000).toISOString(),
-      permissions: body.permissions.pull_requests === 'write'
-        ? { pull_requests: 'write', metadata: 'read' }
+      permissions: body.permissions.issues === 'write'
+        ? { issues: 'write', metadata: 'read' }
         : { issues: 'read', metadata: 'read' }
     }),
     'GET /installation/repositories?per_page=2': {
@@ -154,7 +155,7 @@ test('postAssignedComment requires mandatory created.user matching immutable bot
   }
 });
 
-test('postAssignedComment reuses pull_requests:write ceiling, serializes idempotency, and blocks payload mismatch', async () => {
+test('postAssignedComment uses issues:write ceiling, serializes idempotency, and blocks payload mismatch', async () => {
   await withTempState(async stateFile => {
     const { request, calls } = createMockGitHub();
     const policy = basePolicy(stateFile);
@@ -164,7 +165,7 @@ test('postAssignedComment reuses pull_requests:write ceiling, serializes idempot
     assert.equal(first.commentId, 555);
     assert.equal(first.replayed, false);
     assert.equal(first.tokenRevoked, true);
-    assert.deepEqual(calls[2].body, { repository_ids: [1499961954], permissions: { pull_requests: 'write' } });
+    assert.deepEqual(calls[2].body, { repository_ids: [1499961954], permissions: { issues: 'write' } });
     assert.match(calls[4].body.body, /^\[developer\] Automated communication gate verified\./);
     assert.match(calls[4].body.body, /<!-- pma-idempotency:issue-41-step-1 -->/);
     assert.equal(calls.at(-1)?.method, 'DELETE');
@@ -389,7 +390,7 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
       'POST /app/installations/194305360/access_tokens': {
         token: dummyToken,
         expires_at: new Date(gateNow + 3600_000).toISOString(),
-        permissions: { pull_requests: 'write', metadata: 'read' }
+        permissions: { issues: 'write', metadata: 'read' }
       }
     });
     const gateRes = await postAssignedComment(key, gatePolicy, liveCommentGateConfig, gateMock.request);
@@ -397,5 +398,112 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
     assert.equal(gateRes.commentId, 888);
     assert.equal(gateRes.botUserId, 370236166);
     assert.equal(gateRes.tokenRevoked, true);
+  });
+
+  await withTempState(async stateFile => {
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [liveCommentGateConfig.issueNumber] };
+    const forbiddenMock = createMockGitHub({
+      [`POST /repos/${repo}/issues/43/comments`]: new Error('HTTP 403')
+    });
+    await assert.rejects(() => postAssignedComment(key, policy, liveCommentGateConfig, forbiddenMock.request), /reconcile/);
+
+    // 1. Missing attestation or wrong pinnedIssues denies recovery
+    await assert.rejects(() => recoverGate43AfterHttp403(key, policy, {
+      ownerAttestedDefinitive403: false
+    }, createMockGitHub().request), /ownerAttestedDefinitive403=true/);
+    await assert.rejects(() => recoverGate43AfterHttp403(key, { ...policy, pinnedIssues: [41] }, {
+      ownerAttestedDefinitive403: true
+    }, createMockGitHub().request), /pinned exclusively to issue #43/);
+
+    // 2. If exact bot comment actually exists on GitHub, recovery reconciles to posted without retry
+    const expectedBody = '[developer] ' + liveCommentGateConfig.body + '\n\n<!-- pma-idempotency:' + liveCommentGateConfig.idempotencyKey + ' -->';
+    const foundMock = createMockGitHub({
+      [`GET /repos/${repo}/issues/43`]: { number: 43, state: 'open', title: 'Gate', body: 'x', user: { login: 'adonisv79' } },
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: [
+        { id: 991, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' }, body: expectedBody }
+      ]
+    });
+    const reconciled = await recoverGate43AfterHttp403(key, { ...policy, now: now + 1000 }, {
+      ownerAttestedDefinitive403: true
+    }, foundMock.request);
+    assert.equal(reconciled.recoveredStatus, 'reconciled_posted');
+    assert.equal(reconciled.commentId, 991);
+    assert.equal(reconciled.tokenRevoked, true);
+  });
+
+  await withTempState(async stateFile => {
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [liveCommentGateConfig.issueNumber] };
+    const forbiddenMock = createMockGitHub({
+      [`POST /repos/${repo}/issues/43/comments`]: new Error('HTTP 403')
+    });
+    await assert.rejects(() => postAssignedComment(key, policy, liveCommentGateConfig, forbiddenMock.request), /reconcile/);
+
+    // 3. Absent on GitHub + ownerAttestedDefinitive403=true preserves auditHistory and authorizes ONE bounded retry
+    const emptyMock = createMockGitHub({
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: []
+    });
+    const rec = await recoverGate43AfterHttp403(key, { ...policy, now: now + 1000 }, {
+      ownerAttestedDefinitive403: true
+    }, emptyMock.request);
+    assert.equal(rec.recoveredStatus, 'retry_authorized');
+    assert.equal(rec.retriesRemaining, 1);
+    const savedAfterRec = JSON.parse(readFileSync(stateFile, 'utf8'));
+    assert.equal(savedAfterRec.auditHistory.length, 1);
+    assert.equal(savedAfterRec.auditHistory[0].type, 'rejected_403_attempt');
+    assert.equal(savedAfterRec.claims[liveCommentGateConfig.idempotencyKey].status, 'retry_authorized');
+
+    // Second recovery attempt is denied (only one bounded retry permitted)
+    await assert.rejects(() => recoverGate43AfterHttp403(key, { ...policy, now: now + 2000 }, {
+      ownerAttestedDefinitive403: true
+    }, emptyMock.request), /already been used/);
+
+    // Single bounded retry succeeds, preserves auditHistory, and subsequent call replays
+    const retryPolicy = { ...policy, now: now + 60_000 };
+    const retryMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': {
+        token: dummyToken,
+        expires_at: new Date(now + 3600_000).toISOString(),
+        permissions: { issues: 'write', metadata: 'read' }
+      }
+    });
+    const retried = await postAssignedComment(key, retryPolicy, liveCommentGateConfig, retryMock.request);
+    assert.equal(retried.commentId, 888);
+    assert.equal(retried.replayed, false);
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).auditHistory.length, 1);
+
+    const replayed = await postAssignedComment(key, { ...policy, now: now + 61_000 }, liveCommentGateConfig, retryMock.request);
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.commentId, 888);
+  });
+
+  await withTempState(async stateFile => {
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [liveCommentGateConfig.issueNumber] };
+    const forbiddenMock = createMockGitHub({
+      [`POST /repos/${repo}/issues/43/comments`]: new Error('HTTP 403')
+    });
+    await assert.rejects(() => postAssignedComment(key, policy, liveCommentGateConfig, forbiddenMock.request), /reconcile/);
+
+    const emptyMock = createMockGitHub({
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: []
+    });
+    await recoverGate43AfterHttp403(key, { ...policy, now: now + 1000 }, {
+      ownerAttestedDefinitive403: true
+    }, emptyMock.request);
+
+    // Bounded retry fails at mint (!postAttempted): claim must be preserved as retry_exhausted, not deleted
+    const mintFailMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': new Error('mint timeout')
+    });
+    await assert.rejects(() => postAssignedComment(key, { ...policy, now: now + 60_000 }, liveCommentGateConfig, mintFailMock.request), /reconcile uncertain state/);
+    const afterMintFail = JSON.parse(readFileSync(stateFile, 'utf8'));
+    assert.equal(afterMintFail.claims[liveCommentGateConfig.idempotencyKey].status, 'retry_exhausted');
+    assert.equal(afterMintFail.claims[liveCommentGateConfig.idempotencyKey].retriesRemaining, 0);
+
+    // Owner clears lease/escalation after expiry, then third post attempt must still fail closed
+    recoverStateAfterCrash(stateFile, { ownerConfirmed: true, now: now + 61_000 });
+    clearRevocationEscalation(stateFile, {
+      ownerConfirmed: true, reason: 'token_expired_65m', confirmedAt: now + 126 * 60 * 1000
+    });
+    await assert.rejects(() => postAssignedComment(key, { ...policy, now: now + 127 * 60 * 1000 }, liveCommentGateConfig, createMockGitHub().request), /retry_exhausted/);
   });
 });
