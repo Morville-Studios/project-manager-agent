@@ -226,7 +226,7 @@ if [[ "$mode" == --recover-lease-43 ]]; then
   [[ "$lease_approval" == RECOVER-LEASE-ISSUE-43 ]] || fail 'Lease recovery attestation not provided.'
   sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
     -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
-    -p "SetEnvironment=OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms" \
+    --setenv="OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms" \
     -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --recover-lease-43
   printf '%s\n' 'PASS: Owner-operated #43 lease recovery complete. Run setup:broker-state to verify.'
   exit 0
