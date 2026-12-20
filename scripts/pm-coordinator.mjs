@@ -129,6 +129,7 @@ export async function runCoordinatedMilestone(opts) {
 
   // 4. Execute sequential isolated workspace developer -> npm test -> QA -> security
   const ws = createIsolatedWorkspace(repoDir);
+  const runTests = opts.testRunner ?? runIsolatedTests;
   const taskMeta = Object.fromEntries(spec.tasks.map(t => [t.taskId, t]));
   const changedByTask = {};
   let latestCommitSha = ws.baseSha;
@@ -150,8 +151,16 @@ export async function runCoordinatedMilestone(opts) {
           systemPrompt: 'You are the developer running in an isolated disposable git clone. Produce concise, valid file content for targetFile matching the instruction. Never include secrets, external URLs, or touch protected paths. Return JSON matching the schema.',
           userPayload: { taskId, attemptCount, targetFile, instruction: meta.instruction }
         });
-        const applied = applyBoundedWorkspaceEdits(ws.workspaceDir, [{ filePath: targetFile, content: impl.output.content }], impl.output.commitMessage || `feat(coord): ${taskId} (#${issueNumber})`);
-        const tests = runIsolatedTests(ws.workspaceDir);
+        const modelEdits = Array.isArray(impl.output?.edits) ? impl.output.edits : [];
+        const edits = modelEdits.slice(0, 2).map((e, i) => ({
+          filePath: (!targetPrefix || String(e?.filePath ?? '').startsWith(targetPrefix))
+            ? String(e?.filePath || targetFile)
+            : (i === 0 ? targetFile : join(targetPrefix, `task-${taskId}-${i + 1}.md`)),
+          content: e?.content
+        }));
+        if (edits.length === 0) fail('Developer model returned zero edits.');
+        const applied = applyBoundedWorkspaceEdits(ws.workspaceDir, edits, impl.output.commitMessage || `feat(coord): ${taskId} (#${issueNumber})`);
+        const tests = runTests(ws.workspaceDir);
         latestCommitSha = applied.commitSha;
         lastTestSummary = tests.summary;
         changedByTask[taskId] = applied.changedFiles;

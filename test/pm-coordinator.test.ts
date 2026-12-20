@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -45,10 +46,12 @@ test('pm-coordinator runs ticket ingestion, Project #1 DAG planning, local mock 
           };
         } else if (sys.includes('developer')) {
           payload = {
-            filePath: 'docs/examples/coord-test-note.md',
-            content: '# Coordinated Note\nVerified inside isolated workspace.\n',
             commitMessage: 'docs: add coordinated test note (#54)',
-            summary: 'Added docs/examples/coord-test-note.md cleanly.'
+            summary: 'Added docs/examples/coord-test-note.md cleanly.',
+            edits: [{
+              filePath: 'docs/examples/coord-test-note.md',
+              content: '# Coordinated Note\nVerified inside isolated workspace.\n'
+            }]
           };
         } else {
           payload = { verdict: 'PASS', findings: 'Verified against commitSha and npm test.', securityEscalation: false };
@@ -72,6 +75,13 @@ test('pm-coordinator runs ticket ingestion, Project #1 DAG planning, local mock 
       ollamaUrl: `http://127.0.0.1:${port}`,
       model: 'qwen3.8:27b-32k',
       targetPrefix: 'docs/examples/',
+      testRunner: wsDir => {
+        const out = execFileSync('node', ['--test', 'test/sec002-auth-core.test.ts', 'test/broker-service.test.ts'], {
+          cwd: wsDir,
+          encoding: 'utf8'
+        });
+        return { passed: true, exitCode: 0, summary: 'isolated real node --test passed', outputTail: out.slice(-500) };
+      },
       ticketSnapshot: {
         issue: { number: 54, title: 'Coordinated Delivery', body: 'Run E2E test.' },
         comments: [
