@@ -102,7 +102,7 @@ dest=/opt/project-manager-agent-broker
 [[ ! -L "$dest" ]] || fail 'Deployment path is a symlink.'
 sudo -n install -d -o root -g root -m 0755 "$dest"
 trusted_path "$dest" || fail 'Deployment directory is not root-owned and protected.'
-for file in credential-broker.mjs communication-broker.mjs broker-service.mjs; do
+for file in credential-broker.mjs communication-broker.mjs developer-comm.mjs broker-service.mjs; do
   [[ ! -L "$dest/$file" ]] || fail 'Existing deployment file is a symlink.'
   sudo -n install -o root -g root -m 0644 "$scriptdir/$file" "$dest/$file"
 done
