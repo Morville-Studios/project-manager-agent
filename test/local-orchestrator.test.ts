@@ -9,6 +9,7 @@ import {
   completeTaskImplementation,
   initializeMilestone,
   recordBacklogItem,
+  recoverInterruptedClaim,
   runLocalMilestoneCoordination,
   submitReviewVerdict
 } from '../scripts/local-orchestrator.mjs';
@@ -125,4 +126,53 @@ test('orchestrate:demo runs end-to-end local coordination with dummy communicati
   assert.equal(pkg.status, 'ready_for_chief_review');
   assert.equal(pkg.tasksVerified, 3);
   assert.equal(pkg.tasks[1].attempts, 2);
+});
+
+test('orchestrator rejects stale commitSha reviews and supports crash recovery + pause/resume', async () => {
+  await withTempDir(async (_dir, stateFile) => {
+    const spec = {
+      milestoneId: 'm-resume',
+      issueNumber: 54,
+      title: 'Pause/resume and revision binding',
+      tasks: [{ taskId: 't1', title: 'Task 1', maxAttempts: 2 }, { taskId: 't2', title: 'Task 2', maxAttempts: 2 }]
+    };
+
+    // Pause after 1 verified task
+    let calls = 0;
+    const partial = await runLocalMilestoneCoordination(stateFile, spec, {
+      developer: async ({ taskId }) => { calls++; return { summary: taskId, evidence: 'ok', commitSha: 'sha-' + taskId }; },
+      qa: async () => ({ verdict: 'PASS', findings: 'ok' }),
+      security: async () => ({ verdict: 'PASS', findings: 'ok' })
+    }, { pauseAfterTasks: 1 });
+    assert.equal(partial.tasksVerified, 1);
+    assert.equal(calls, 1);
+
+    // Simulate crash during t2 claim, verify stale commitSha review rejection, then resume
+    const c2 = claimNextTask(stateFile, { actorRole: 'local_architect', eventKey: 'c-crash' });
+    assert.equal(c2.taskId, 't2');
+    const rec = recoverInterruptedClaim(stateFile, { actorRole: 'local_architect' });
+    assert.equal(rec.recovered, true);
+    assert.equal(rec.status, 'pending');
+
+    // Resume completes only t2 without re-running t1
+    const resumed = await runLocalMilestoneCoordination(stateFile, spec, {
+      developer: async ({ taskId }) => { calls++; return { summary: taskId, evidence: 'ok', commitSha: 'sha-' + taskId }; },
+      qa: async () => ({ verdict: 'PASS', findings: 'ok' }),
+      security: async () => ({ verdict: 'PASS', findings: 'ok' })
+    });
+    assert.equal(resumed.status, 'ready_for_chief_review');
+    assert.equal(resumed.tasksVerified, 2);
+    assert.equal(calls, 2);
+  });
+
+  await withTempDir((_dir, stateFile) => {
+    initializeMilestone(stateFile, { milestoneId: 'm-rev', issueNumber: 54, title: 'Rev', tasks: [{ taskId: 't1', title: 'T1' }] });
+    const c = claimNextTask(stateFile, { actorRole: 'local_architect', eventKey: 'c-rev' });
+    completeTaskImplementation(stateFile, {
+      actorRole: 'developer', taskId: 't1', leaseToken: c.leaseToken, commitSha: 'commit-new', summary: 'x', evidence: 'ok', eventKey: 'i-rev'
+    });
+    assert.throws(() => submitReviewVerdict(stateFile, {
+      actorRole: 'qa', taskId: 't1', commitSha: 'commit-old', verdict: 'PASS', findings: 'stale', eventKey: 'q-rev'
+    }), /Stale or mismatched review commitSha/);
+  });
 });

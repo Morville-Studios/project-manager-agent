@@ -17,6 +17,7 @@
     "setup:broker-recover-lease-43": "bash scripts/broker-deploy.sh --recover-lease-43",
     "setup:broker-ticket": "bash scripts/broker-deploy.sh --ticket-comm",
     "orchestrate:demo": "node scripts/orchestrator-demo.mjs",
+    "orchestrate:run": "node scripts/orchestrate-milestone.mjs",
     "setup:broker-state": "bash scripts/broker-deploy.sh --inspect-state",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"

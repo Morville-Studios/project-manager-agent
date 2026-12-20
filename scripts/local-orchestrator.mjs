@@ -137,12 +137,14 @@ export function initializeMilestone(stateFile, spec) {
         assignedRole: 'developer',
         status: 'pending',
         leaseToken: null,
+        commitSha: null,
         attemptCount: 0,
         maxAttempts,
         summary: null,
         evidence: null,
         qaVerdict: null,
         securityVerdict: null,
+        reviewedCommitSha: null,
         updatedAt: now
       };
     }
@@ -231,13 +233,17 @@ export function completeTaskImplementation(stateFile, opts) {
 
     task.status = 'implemented';
     task.leaseToken = null;
+    task.commitSha = typeof opts.commitSha === 'string' && opts.commitSha.trim() ? opts.commitSha.trim() : null;
     task.summary = sanitizeDetail(opts.summary ?? '');
     task.evidence = sanitizeDetail(opts.evidence);
+    task.qaVerdict = null;
+    task.securityVerdict = null;
+    task.reviewedCommitSha = null;
     task.updatedAt = now;
     state.milestone.updatedAt = now;
 
     appendEvent(state, 'task_implemented', 'developer', task.evidence, task.taskId, now);
-    const receipt = { taskId: task.taskId, status: task.status };
+    const receipt = { taskId: task.taskId, status: task.status, commitSha: task.commitSha };
     state.processedEventKeys[opts.eventKey] = receipt;
     save(state);
     return receipt;
@@ -266,6 +272,9 @@ export function submitReviewVerdict(stateFile, opts) {
     if (!task) fail('Unknown taskId.');
     if (!['implemented', 'qa_passed', 'security_passed'].includes(task.status))
       fail('Task is not awaiting review.');
+    if (task.commitSha && opts.commitSha !== task.commitSha)
+      fail('Stale or mismatched review commitSha (expected ' + task.commitSha + ').');
+    if (task.commitSha) task.reviewedCommitSha = task.commitSha;
 
     if (opts.actorRole === 'qa') {
       if (task.qaVerdict !== null) fail('QA verdict already recorded for this attempt.');
@@ -365,16 +374,53 @@ export function buildMilestoneEvidencePackage(stateFile, opts = {}) {
 }
 
 /**
- * End-to-end sequential milestone coordinator using local-only developer/QA/security handlers.
+ * Recovers a milestone after an unexpected process crash while a task was 'claimed'.
+ * Returns the interrupted task to 'pending' without losing verified tasks.
+ *
+ * @param {string} stateFile
+ * @param {{ actorRole: string, now?: number }} opts
+ */
+export function recoverInterruptedClaim(stateFile, opts) {
+  if (!opts || opts.actorRole !== 'local_architect') fail('Only local_architect may recover interrupted claims.');
+  const now = opts.now ?? Date.now();
+  return withOrchestratorLock(stateFile, (state, save) => {
+    assertMilestoneMutable(state);
+    const activeId = state.taskOrder.find(id => state.tasks[id].status === 'claimed');
+    if (!activeId) return { recovered: false, taskId: null };
+    const task = state.tasks[activeId];
+    task.leaseToken = null;
+    if (task.attemptCount >= task.maxAttempts) {
+      task.status = 'escalated';
+      state.milestone.status = 'escalated';
+      appendEvent(state, 'milestone_escalated', 'local_architect', 'Interrupted task exhausted attempts.', activeId, now);
+    } else {
+      task.status = 'pending';
+      appendEvent(state, 'claim_recovered_after_crash', 'local_architect', 'Returned interrupted claim to pending.', activeId, now);
+    }
+    task.updatedAt = now;
+    state.milestone.updatedAt = now;
+    save(state);
+    return { recovered: true, taskId: activeId, status: task.status };
+  });
+}
+
+/**
+ * End-to-end sequential milestone coordinator with durable resume and revision-bound reviews.
  *
  * @param {string} stateFile
  * @param {{ milestoneId: string, issueNumber: number, title: string, tasks: Array<{ taskId: string, title: string, maxAttempts?: number }> }} spec
- * @param {{ developer: (task: any) => Promise<{ summary: string, evidence: string }>, qa: (task: any) => Promise<{ verdict: 'PASS' | 'FAIL', findings: string }>, security: (task: any) => Promise<{ verdict: 'PASS' | 'FAIL', findings: string, securityEscalation?: boolean }> }} handlers
+ * @param {{ developer: (task: any) => Promise<{ summary: string, evidence: string, commitSha?: string, diff?: string }>, qa: (task: any) => Promise<{ verdict: 'PASS' | 'FAIL', findings: string }>, security: (task: any) => Promise<{ verdict: 'PASS' | 'FAIL', findings: string, securityEscalation?: boolean }> }} handlers
+ * @param {{ pauseAfterTasks?: number }} [runOpts]
  */
-export async function runLocalMilestoneCoordination(stateFile, spec, handlers) {
+export async function runLocalMilestoneCoordination(stateFile, spec, handlers, runOpts = {}) {
   initializeMilestone(stateFile, spec);
+  recoverInterruptedClaim(stateFile, { actorRole: 'local_architect' });
 
+  let verifiedThisRun = 0;
   for (;;) {
+    if (Number.isSafeInteger(runOpts.pauseAfterTasks) && verifiedThisRun >= runOpts.pauseAfterTasks) {
+      return buildMilestoneEvidencePackage(stateFile);
+    }
     const claim = claimNextTask(stateFile, {
       actorRole: 'local_architect',
       eventKey: 'claim-' + spec.milestoneId + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
@@ -386,6 +432,7 @@ export async function runLocalMilestoneCoordination(stateFile, spec, handlers) {
       actorRole: 'developer',
       taskId: claim.taskId,
       leaseToken: claim.leaseToken,
+      commitSha: devResult.commitSha,
       summary: devResult.summary,
       evidence: devResult.evidence,
       eventKey: 'impl-' + claim.taskId + '-a' + claim.attemptCount
@@ -395,6 +442,7 @@ export async function runLocalMilestoneCoordination(stateFile, spec, handlers) {
     const afterQa = submitReviewVerdict(stateFile, {
       actorRole: 'qa',
       taskId: claim.taskId,
+      commitSha: devResult.commitSha,
       verdict: qaResult.verdict,
       findings: qaResult.findings,
       eventKey: 'qa-' + claim.taskId + '-a' + claim.attemptCount
@@ -406,12 +454,14 @@ export async function runLocalMilestoneCoordination(stateFile, spec, handlers) {
     const afterSec = submitReviewVerdict(stateFile, {
       actorRole: 'security',
       taskId: claim.taskId,
+      commitSha: devResult.commitSha,
       verdict: secResult.verdict,
       findings: secResult.findings,
       securityEscalation: secResult.securityEscalation,
       eventKey: 'sec-' + claim.taskId + '-a' + claim.attemptCount
     });
     if (afterSec.milestoneStatus === 'escalated') break;
+    if (afterSec.status === 'verified') verifiedThisRun += 1;
   }
 
   return buildMilestoneEvidencePackage(stateFile);
