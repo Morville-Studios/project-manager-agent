@@ -64,20 +64,39 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
     assert.equal(uiRes.status, 200);
     assert.ok((await uiRes.text()).includes('AI-BOX SDLC Command Center'));
 
-    // 2. Move card on 8-column board
+    // 2. Move card & update priority on 8-column board
     const moveRes = await fetch(baseUrl + '/api/board/move', {
       method: 'POST',
       headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ issueNumber: 54, status: 'Ready', assignedAgent: 'architect' })
+      body: JSON.stringify({ issueNumber: 54, status: 'Ready', priority: 'P0', assignedAgent: 'architect' })
     });
     assert.equal(moveRes.status, 200);
-    assert.equal((await moveRes.json()).item.status, 'Ready');
+    const moved = await moveRes.json();
+    assert.equal(moved.item.status, 'Ready');
+    assert.equal(moved.item.priority, 'P0');
 
-    // 3. Trigger async SDLC pipeline run and wait for ready_for_chief_review
+    // Verify batch endpoint executes Ready queue using supplied ticketSnapshot
+    const batchRes = await fetch(baseUrl + '/api/runs/batch', {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ticketsByIssue: {
+          54: { issue: { number: 54, title: 'Batch 54', body: 'Create docs/examples/dash-demo.md cleanly.' }, comments: [] }
+        }
+      })
+    });
+    assert.equal(batchRes.status, 202);
+    for (let i = 0; i < 40; i++) {
+      const rData = await (await fetch(baseUrl + '/api/runs')).json();
+      if (rData.runs[0] && rData.runs[0].state !== 'running') break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+
+    // 3. Trigger async SDLC pipeline run on issue #55 and wait for ready_for_chief_review
     const startRes = await fetch(baseUrl + '/api/runs/start', {
       method: 'POST',
       headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ issueNumber: 54, objective: 'Create docs/examples/dash-demo.md cleanly.' })
+      body: JSON.stringify({ issueNumber: 55, objective: 'Create docs/examples/dash-demo.md cleanly.' })
     });
     assert.equal(startRes.status, 202);
 
@@ -93,7 +112,7 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
 
     // Card auto-moved to Awaiting Merging!
     const boardAfter = await (await fetch(baseUrl + '/api/board')).json();
-    assert.equal(boardAfter.items['54'].status, 'Awaiting Merging');
+    assert.equal(boardAfter.items['55'].status, 'Awaiting Merging');
 
     // 4. Approve SEC-002 grant and deliver via UI API -> moves card to Done!
     const authId = run.result.sec002Grant.authId;
@@ -124,7 +143,7 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
     assert.equal((await delRes.json()).consumed, true);
 
     const boardFinal = await (await fetch(baseUrl + '/api/board')).json();
-    assert.equal(boardFinal.items['54'].status, 'Done');
+    assert.equal(boardFinal.items['55'].status, 'Done');
   } finally {
     await srv.close();
     await new Promise(r => ollama.close(() => r()));

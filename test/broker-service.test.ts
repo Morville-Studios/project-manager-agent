@@ -26,9 +26,11 @@ test('broker-deploy.sh uses valid systemd-run --setenv syntax instead of SetEnvi
   assert.ok(!script.includes('SetEnvironment='));
   assert.ok(script.includes('--setenv="OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms"'));
 });
-test('broker-deploy.sh supports --strict-prompts restore while allowing clean local branches safely', () => {
+test('broker-deploy.sh defaults to strict owner confirmation prompts while supporting --dev-prompts and local branch confirmation', () => {
   const script = readFileSync(new URL('../scripts/broker-deploy.sh', import.meta.url), 'utf8');
   assert.ok(!script.includes('Use reviewed merged main.'));
+  assert.ok(script.includes('strict_prompts="${PMA_STRICT_PROMPTS:-1}"'));
+  assert.ok(script.includes('--dev-prompts'));
   assert.ok(script.includes('git -C "$repo" rev-parse --verify HEAD'));
   assert.ok(script.includes('status --porcelain --untracked-files=no'));
   assert.ok(script.includes('--strict-prompts'));

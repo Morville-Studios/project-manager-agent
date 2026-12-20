@@ -168,6 +168,10 @@ export function moveBoardItem(stateDir, issueNumber, patch = {}, opts = {}) {
   if (patch.status && !project1Statuses.includes(patch.status)) fail('Invalid Project #1 status: ' + patch.status);
   if (patch.assignedAgent !== undefined && patch.assignedAgent !== null && !project1Agents.includes(patch.assignedAgent))
     fail('Invalid assignedAgent: ' + patch.assignedAgent);
+  if (patch.priority !== undefined && !['P0', 'P1', 'P2', 'P3'].includes(patch.priority))
+    fail('Invalid priority: ' + patch.priority);
+  if (patch.dependsOn !== undefined && (!Array.isArray(patch.dependsOn) || !patch.dependsOn.every(n => Number.isSafeInteger(n) && n > 0)))
+    fail('Invalid dependsOn list.');
 
   ensureDir(stateDir);
   const boardFile = join(stateDir, 'board-state.json');
@@ -194,26 +198,35 @@ export function moveBoardItem(stateDir, issueNumber, patch = {}, opts = {}) {
   state.items[key] = updated;
   reconcileProjectItems(Object.values(state.items));
 
-  // Optional live GraphQL ProjectV2 Status update if connected with `project` scope
+  // Optional live GraphQL ProjectV2 field updates (Status, Priority, Size, Assigned Agent)
   let upstreamSynced = false;
-  if (state.mode === 'live_github_project_v2' && state.githubProject?.id && updated.projectItemId && patch.status && !opts.skipGitHub) {
-    const statusField = state.githubProject.fields?.find(f => f.name === 'Status');
-    const opt = statusField?.options?.find(o => o.name === patch.status);
-    if (statusField?.id && opt?.id) {
-      const mut = `mutation($p:ID!,$i:ID!,$f:ID!,$v:String!) {
-        updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$v}}) {
-          projectV2Item { id }
-        }
-      }`;
-      execFileSync('gh', [
-        'api', 'graphql',
-        '-f', `query=${mut}`,
-        '-F', `p=${state.githubProject.id}`,
-        '-F', `i=${updated.projectItemId}`,
-        '-F', `f=${statusField.id}`,
-        '-F', `v=${opt.id}`
-      ], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
-      upstreamSynced = true;
+  if (state.mode === 'live_github_project_v2' && state.githubProject?.id && updated.projectItemId && !opts.skipGitHub) {
+    const fieldMap = {
+      Status: patch.status,
+      Priority: patch.priority,
+      Size: patch.size,
+      'Assigned Agent': patch.assignedAgent
+    };
+    const mut = `mutation($p:ID!,$i:ID!,$f:ID!,$v:String!) {
+      updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$v}}) {
+        projectV2Item { id }
+      }
+    }`;
+    for (const [fieldName, val] of Object.entries(fieldMap)) {
+      if (!val) continue;
+      const field = state.githubProject.fields?.find(f => f.name === fieldName);
+      const opt = field?.options?.find(o => o.name === val);
+      if (field?.id && opt?.id) {
+        execFileSync('gh', [
+          'api', 'graphql',
+          '-f', `query=${mut}`,
+          '-F', `p=${state.githubProject.id}`,
+          '-F', `i=${updated.projectItemId}`,
+          '-F', `f=${field.id}`,
+          '-F', `v=${opt.id}`
+        ], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
+        upstreamSynced = true;
+      }
     }
   }
 

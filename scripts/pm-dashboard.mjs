@@ -7,10 +7,10 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { project1Statuses } from './github-event-router.mjs';
 import { createIsolatedWorkspace, destroyIsolatedWorkspace } from './isolated-workspace.mjs';
-import { deliverApprovedPatch, runCoordinatedMilestone } from './pm-coordinator.mjs';
+import { deliverApprovedPatch, runBatchCoordinatedQueue, runCoordinatedMilestone } from './pm-coordinator.mjs';
 import { loadOrSyncBoard, moveBoardItem } from './project-board-client.mjs';
 import { createSec002AuthServer } from './sec002-auth-server.mjs';
-import { listWorkflowRecords, startLocalTemporalDocker, temporalHealth } from './temporal-runtime.mjs';
+import { getWorkflowHistory, listWorkflowRecords, startLocalTemporalDocker, temporalHealth } from './temporal-runtime.mjs';
 
 function renderDashboardHtml(rpId) {
   const safeRp = String(rpId).replace(/[<>&"]/g, '');
@@ -62,8 +62,9 @@ function renderDashboardHtml(rpId) {
     <input id="runIssue" type="number" value="56" min="1">
     <label>Optional Custom Task Objective (leave blank to read GitHub issue)</label>
     <textarea id="runObj" rows="2" placeholder="e.g. Create a greeting helper and unit test cleanly"></textarea>
-    <div style="display:flex;gap:8px">
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button id="startRunBtn">Run Architect → Dev → Test → QA → Sec</button>
+      <button id="batchBtn" class="success">Run All Ready Queue</button>
       <button id="refreshBtn" class="secondary">Sync Now</button>
     </div>
   </div>
@@ -181,6 +182,11 @@ window.triggerIssue = async issueNumber => {
 };
 
 document.getElementById('startRunBtn').onclick = () => triggerIssue(Number(document.getElementById('runIssue').value || '56'));
+document.getElementById('batchBtn').onclick = async () => {
+  const res = await api('/api/runs/batch', {});
+  msg('Started batch SDLC queue across ' + res.readyCount + ' Ready issue(s).');
+  await refreshAll();
+};
 document.getElementById('refreshBtn').onclick = () => refreshAll();
 
 document.getElementById('enrollBtn').onclick = async () => {
@@ -275,11 +281,20 @@ export function createPmDashboardServer(opts) {
 
       if (req.method === 'POST' && url.pathname === '/api/board/move') {
         const body = await readJsonBody(req);
-        const moved = moveBoardItem(stateDir, Number(body.issueNumber), {
-          status: body.status,
-          assignedAgent: body.assignedAgent
-        }, { repoDir, skipGitHub: opts.skipGitHub });
+        const patch = {};
+        if (body.status !== undefined) patch.status = body.status;
+        if (body.assignedAgent !== undefined) patch.assignedAgent = body.assignedAgent;
+        if (body.priority !== undefined) patch.priority = body.priority;
+        if (body.dependsOn !== undefined) patch.dependsOn = body.dependsOn;
+        const moved = moveBoardItem(stateDir, Number(body.issueNumber), patch, { repoDir, skipGitHub: opts.skipGitHub });
         sendJson(res, 200, moved);
+        return true;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/temporal/history') {
+        const wfId = url.searchParams.get('workflowId') ?? '';
+        const history = await getWorkflowHistory(temporalHttpUrl, wfId);
+        sendJson(res, 200, { workflowId: wfId, events: history });
         return true;
       }
 
@@ -354,6 +369,45 @@ export function createPmDashboardServer(opts) {
         return true;
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/runs/batch') {
+        const board = loadOrSyncBoard(stateDir, { repoDir, skipGitHub: opts.skipGitHub, issueFetcher: opts.issueFetcher });
+        const readyCount = board.reconciled.readyQueue.length;
+        const batchEntry = {
+          runId: `batch-${Date.now().toString(36)}`,
+          issueNumber: readyCount > 0 ? board.reconciled.readyQueue[0].issueNumber : 0,
+          state: 'running',
+          startedAt: Date.now(),
+          result: null,
+          patchPreview: null,
+          error: null
+        };
+        runs.push(batchEntry);
+        Promise.resolve().then(() => runBatchCoordinatedQueue({
+          projectItems: Object.values(board.items),
+          ticketsByIssue: body.ticketsByIssue,
+          repoDir,
+          stateDir,
+          authDbPath: dbPath,
+          ollamaUrl,
+          temporalHttpUrl,
+          model: opts.model,
+          targetPrefix: opts.targetPrefix ?? '',
+          testRunner: opts.testRunner
+        })).then(batchRes => {
+          batchEntry.state = batchRes.escalatedCount > 0 ? 'escalated' : 'ready_for_chief_review';
+          batchEntry.result = batchRes;
+          const firstWithPatch = batchRes.results?.find(r => r?.patchPath && existsSync(r.patchPath));
+          if (firstWithPatch) {
+            batchEntry.patchPreview = readFileSync(firstWithPatch.patchPath, 'utf8').slice(0, 4000);
+          }
+        }).catch(err => {
+          batchEntry.state = 'failed';
+          batchEntry.error = err?.message ?? 'Batch run failed';
+        });
+        sendJson(res, 202, { accepted: true, runId: batchEntry.runId, readyCount });
+        return true;
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/runs/deliver') {
         const body = await readJsonBody(req);
         const match = [...runs].reverse().find(r => r.result?.sec002Grant?.authId === body.authId);
@@ -370,7 +424,10 @@ export function createPmDashboardServer(opts) {
             patchPath: match.result.patchPath,
             targetRepoDir: ws.workspaceDir,
             stateDir,
-            branchName: `ai-box/issue-${match.issueNumber}`
+            branchName: `ai-box/issue-${match.issueNumber}`,
+            pushBranch: Boolean(body.pushBranch),
+            createPr: Boolean(body.createPr),
+            prTitle: body.prTitle
           });
           sendJson(res, 200, delivered);
         } finally {

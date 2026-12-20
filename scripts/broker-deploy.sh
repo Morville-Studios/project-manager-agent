@@ -4,16 +4,17 @@ set -euo pipefail
 export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
-strict_prompts="${PMA_STRICT_PROMPTS:-0}"
+strict_prompts="${PMA_STRICT_PROMPTS:-1}"
 mode=''
 for arg in "$@"; do
   case "$arg" in
     --strict-prompts) strict_prompts=1 ;;
+    --dev-prompts) strict_prompts=0 ;;
     --prepare|--verify|--verify-comment|--recover-comment-43|--recover-lease-43|--ticket-comm|--inspect-state)
       [[ -z "$mode" ]] || fail 'Specify at most one deployment mode.'
       mode="$arg"
       ;;
-    *) fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state (optional --strict-prompts).' ;;
+    *) fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state (optional --strict-prompts or --dev-prompts).' ;;
   esac
 done
 mode="${mode:---prepare}"

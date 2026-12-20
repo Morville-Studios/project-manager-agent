@@ -106,6 +106,21 @@ export async function listWorkflowRecords(httpUrl, namespace = 'default', fetchI
   }));
 }
 
+export async function getWorkflowHistory(httpUrl, workflowId, namespace = 'default', fetchImpl = fetch) {
+  const origin = assertLoopbackTemporalUrl(httpUrl);
+  if (!workflowId || typeof workflowId !== 'string') fail('Valid workflowId is required.');
+  const res = await fetchImpl(`${origin}/api/v1/namespaces/${encodeURIComponent(namespace)}/workflows/${encodeURIComponent(workflowId)}/history`, {
+    signal: AbortSignal.timeout(5000)
+  });
+  if (!res.ok) fail(`Temporal workflow history failed (${res.status}).`);
+  const data = await res.json();
+  return (data.history?.events ?? []).map(ev => ({
+    eventId: ev.eventId,
+    eventTime: ev.eventTime,
+    eventType: ev.eventType
+  }));
+}
+
 export async function startLocalTemporalDocker({
   containerName = defaultContainer,
   image = defaultImage,
