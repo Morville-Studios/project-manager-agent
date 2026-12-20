@@ -11,6 +11,7 @@ import { applyBoundedWorkspaceEdits, createIsolatedWorkspace, destroyIsolatedWor
 import { roleSchemas, runRoleInference, selectInstalledQwenModel } from './local-model-runner.mjs';
 import { runLocalMilestoneCoordination } from './local-orchestrator.mjs';
 import { computeActionHash, consumeAuthorization, getAuthorization, proposeAuthorization } from './sec002-auth-core.mjs';
+import { signalWorkflowRecord, startWorkflowRecord, temporalHealth, terminateWorkflowRecord } from './temporal-runtime.mjs';
 
 export class CoordinatorError extends Error {}
 function fail(reason) { throw new CoordinatorError(reason); }
@@ -31,6 +32,29 @@ export function fetchIssueSnapshotViaGh(issueNumber, repoDir = process.cwd()) {
     timeout: 20_000
   });
   return { issue: JSON.parse(issueRaw), comments: JSON.parse(commentsRaw) };
+}
+
+export function fetchOpenIssuesViaGh(limit = 20, repoDir = process.cwd()) {
+  const raw = execFileSync('gh', ['issue', 'list', '--state', 'open', '--limit', String(limit), '--json', 'number,title,labels,updatedAt,url'], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    timeout: 20_000
+  });
+  return JSON.parse(raw);
+}
+
+function capturePatchArtifact(workspaceDir, stateDir, issueNumber, baseSha, commitSha) {
+  if (!commitSha || commitSha === baseSha) return null;
+  const patchDir = join(stateDir, 'patches');
+  ensurePrivateDir(patchDir);
+  const patchPath = join(patchDir, `issue-${issueNumber}-${commitSha.slice(0, 12)}.patch`);
+  const patchText = execFileSync('git', ['format-patch', '--stdout', `${baseSha}..${commitSha}`], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    timeout: 20_000
+  });
+  writeFileSync(patchPath, patchText, { encoding: 'utf8', mode: 0o600 });
+  return patchPath;
 }
 
 function ensurePrivateDir(dirPath) {
@@ -80,7 +104,23 @@ export async function runCoordinatedMilestone(opts) {
     projectPlan = reconcileProjectItems(snapshot.projectItems);
   }
 
-  // 3. Decompose task plan via loopback Ollama (or resume existing checkpoint)
+  // 3. Probe Temporal visibility runtime if enabled/running (loopback-only)
+  const temporalHttpUrl = opts.temporalHttpUrl ?? 'http://127.0.0.1:7243';
+  const temporalStatus = await temporalHealth(temporalHttpUrl);
+  let temporalWorkflow = null;
+  if (temporalStatus.reachable) {
+    const wfId = `coord-issue-${issueNumber}-${Date.now().toString(36)}`;
+    temporalWorkflow = await startWorkflowRecord(temporalHttpUrl, {
+      workflowId: wfId,
+      workflowType: 'CoordinatedMilestoneWorkflow',
+      taskQueue: 'pma-coord',
+      input: { issueNumber, cursor: ingestion.cursor, acceptedInstructions: ingestion.acceptedInstructions.length }
+    });
+  } else if (opts.requireTemporal) {
+    fail('Temporal HTTP API is unreachable on loopback while requireTemporal=true.');
+  }
+
+  // 4. Decompose task plan via loopback Ollama (or resume existing checkpoint)
   const ollamaUrl = opts.ollamaUrl ?? 'http://127.0.0.1:11434';
   const model = opts.model ?? await selectInstalledQwenModel(ollamaUrl);
   const targetPrefix = opts.targetPrefix ?? '';
@@ -197,7 +237,8 @@ export async function runCoordinatedMilestone(opts) {
       }
     }, { pauseAfterTasks: opts.pauseAfterTasks });
 
-    // 5. Propose action-bound SEC-002 grant if all tasks are verified
+    // 5. Capture reproducible patch artifact and propose SEC-002 grant if verified
+    const patchPath = capturePatchArtifact(ws.workspaceDir, stateDir, issueNumber, ws.baseSha, latestCommitSha);
     let sec002Grant = null;
     if (evidence.status === 'ready_for_chief_review') {
       const action = {
@@ -220,9 +261,36 @@ export async function runCoordinatedMilestone(opts) {
       writeFileSync(join(stateDir, `evidence-issue-${issueNumber}.json`), JSON.stringify({
         evidence,
         projectPlan,
+        patchPath,
+        temporalWorkflow,
         ingestion: { acceptedCount: ingestion.acceptedInstructions.length, cursor: ingestion.cursor },
         sec002Grant: { authId: sec002Grant.authId, actionHash: sec002Grant.actionHash, expiresAt: sec002Grant.expiresAt }
       }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+      if (temporalWorkflow) {
+        await signalWorkflowRecord(temporalHttpUrl, {
+          workflowId: temporalWorkflow.workflowId,
+          runId: temporalWorkflow.runId,
+          signalName: 'sec002_proposed',
+          input: { authId: sec002Grant.authId, actionHash: sec002Grant.actionHash, commitSha: latestCommitSha }
+        });
+        await terminateWorkflowRecord(temporalHttpUrl, {
+          workflowId: temporalWorkflow.workflowId,
+          runId: temporalWorkflow.runId,
+          reason: 'Verified ready_for_chief_review; SEC-002 grant proposed'
+        });
+      }
+    } else if (temporalWorkflow) {
+      await signalWorkflowRecord(temporalHttpUrl, {
+        workflowId: temporalWorkflow.workflowId,
+        runId: temporalWorkflow.runId,
+        signalName: 'milestone_status',
+        input: { status: evidence.status, tasksVerified: evidence.tasksVerified }
+      });
+      await terminateWorkflowRecord(temporalHttpUrl, {
+        workflowId: temporalWorkflow.workflowId,
+        runId: temporalWorkflow.runId,
+        reason: `Coordinator stopped with status=${evidence.status}`
+      });
     }
 
     return {
@@ -231,6 +299,9 @@ export async function runCoordinatedMilestone(opts) {
       model,
       baseSha: ws.baseSha,
       commitSha: latestCommitSha,
+      patchPath,
+      temporalMode: temporalWorkflow ? 'live_temporal_http' : 'offline_sqlite',
+      temporalWorkflow,
       testSummary: lastTestSummary,
       evidence,
       projectPlan,
@@ -239,6 +310,34 @@ export async function runCoordinatedMilestone(opts) {
   } finally {
     destroyIsolatedWorkspace(ws.parentDir);
   }
+}
+
+/**
+ * Executes a dependency-ordered batch across ready Project #1 items (priority P0 -> P3).
+ */
+export async function runBatchCoordinatedQueue({ projectItems, ticketsByIssue, ...runOpts }) {
+  const plan = reconcileProjectItems(projectItems);
+  const priorityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 };
+  const sortedReady = [...plan.readyQueue].sort((a, b) =>
+    (priorityOrder[a.priority] ?? 9) - (priorityOrder[b.priority] ?? 9) || a.issueNumber - b.issueNumber
+  );
+
+  const results = [];
+  for (const item of sortedReady) {
+    const res = await runCoordinatedMilestone({
+      ...runOpts,
+      issueNumber: item.issueNumber,
+      ticketSnapshot: ticketsByIssue?.[item.issueNumber]
+    });
+    results.push(res);
+  }
+  return {
+    plan,
+    executedIssues: results.map(r => r.issueNumber),
+    readyForReviewCount: results.filter(r => r.status === 'ready_for_chief_review').length,
+    escalatedCount: results.filter(r => r.status === 'escalated').length,
+    results
+  };
 }
 
 /**
@@ -262,6 +361,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const stateDir = flag('--state-dir', join(homedir(), '.local', 'state', 'project-manager-agent'));
   const targetPrefix = flag('--target-prefix', 'docs/examples/');
   const model = flag('--model') || undefined;
+  const temporalHttpUrl = flag('--temporal-url') || undefined;
+  const requireTemporal = args.includes('--require-temporal');
   const pauseAfterRaw = flag('--pause-after');
   const pauseAfterTasks = pauseAfterRaw ? Number(pauseAfterRaw) : undefined;
   const ticketSnapshot = ticketFile ? JSON.parse(readFileSync(resolve(ticketFile), 'utf8')) : undefined;
@@ -273,6 +374,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     stateDir,
     targetPrefix,
     model,
+    temporalHttpUrl,
+    requireTemporal,
     pauseAfterTasks
   });
   console.log(JSON.stringify(result, null, 2));

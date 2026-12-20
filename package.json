@@ -20,6 +20,10 @@
     "orchestrate:run": "node scripts/orchestrate-milestone.mjs",
     "auth:server": "node scripts/sec002-auth-server.mjs",
     "coordinator:run": "node scripts/pm-coordinator.mjs",
+    "coordinator:daemon": "node scripts/pm-daemon.mjs",
+    "temporal:up": "node scripts/temporal-runtime.mjs up",
+    "temporal:down": "node scripts/temporal-runtime.mjs down",
+    "temporal:status": "node scripts/temporal-runtime.mjs status",
     "setup:broker-state": "bash scripts/broker-deploy.sh --inspect-state",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"
