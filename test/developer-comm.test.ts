@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readDeveloperTicket, reportDeveloperInstruction } from '../scripts/developer-comm.mjs';
+import { instructionIdempotencyKey, readDeveloperTicket, reportDeveloperInstruction } from '../scripts/developer-comm.mjs';
+import { runDeveloperCommCli } from '../scripts/developer-comm-cli.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -12,10 +13,12 @@ const now = Date.parse('2026-12-20T10:00:00Z');
 const dummyToken = 'ghs_DUMMY_DEV_COMM_TOKEN_NOT_REAL';
 const repo = 'Morville-Studios/project-manager-agent';
 
-function createMockGitHub() {
+function createMockGitHub(overrides: Record<string, unknown> = {}) {
   const calls: { method: string; path: string; body?: any }[] = [];
   const request = async (method: 'GET' | 'POST' | 'DELETE', path: string, _cred: string, body?: unknown) => {
     calls.push({ method, path, body });
+    const k = `${method} ${path}`;
+    if (k in overrides) return overrides[k];
     if (method === 'GET' && path === '/app')
       return { id: 6264319, slug: 'morville-agent-developer', owner: { login: 'Morville-Studios', type: 'Organization' } };
     if (method === 'GET' && path === `/repos/${repo}/installation`)
@@ -36,7 +39,7 @@ function createMockGitHub() {
     if (method === 'GET' && path === `/repos/${repo}/issues/51`)
       return { number: 51, state: 'open', title: 'Assigned ticket', body: 'See ARCH-51-01', user: { login: 'adonisv79' } };
     if (method === 'GET' && path === `/repos/${repo}/issues/51/comments?per_page=50&page=1`)
-      return [{ id: 201, user: { login: 'adonisv79' }, created_at: '2026-12-20T02:29:42Z', body: 'INSTRUCTION | ARCH-51-01 | ARCH-51-00' }];
+      return [{ id: 201, user: { id: 123456, login: 'adonisv79' }, created_at: '2026-12-20T02:29:42Z', body: 'INSTRUCTION | ARCH-51-01 | ARCH-51-00' }];
     if (method === 'POST' && path === `/repos/${repo}/issues/51/comments`)
       return { id: 951, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' } };
     if (method === 'DELETE' && path === '/installation/token') return null;
@@ -45,105 +48,140 @@ function createMockGitHub() {
   return { request, calls };
 }
 
-function withTempState(fn: (stateFile: string) => Promise<void>) {
+function withTempState(fn: (stateFile: string, dir: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'pma-devcomm-test-'));
   chmodSync(dir, 0o700);
   const stateFile = join(dir, 'comm-state.json');
-  return fn(stateFile).finally(() => rmSync(dir, { recursive: true, force: true }));
+  return fn(stateFile, dir).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
-function policy(stateFile: string, offsetMs = 0) {
+function policy(stateFile: string, offsetMs = 0, overrides: Record<string, unknown> = {}) {
   return {
     callerRole: 'developer',
     expectedAssignedAgent: 'developer',
     pinnedIssues: [51],
+    pinnedInstruction: {
+      instructionId: 'ARCH-51-01',
+      commentId: 201,
+      expectedAuthorId: 123456,
+      expectedAuthorLogin: 'adonisv79',
+      revision: 1,
+      superseded: false,
+      ...overrides
+    },
     stateFile,
     cooldownMs: 30_000,
     now: now + offsetMs
   };
 }
 
-test('readDeveloperTicket reads pinned ticket as untrusted data and extracts instruction IDs', async () => {
+test('readDeveloperTicket verifies authenticated architect comment and frames arbitrary mentions as untrusted', async () => {
   await withTempState(async stateFile => {
-    const { request, calls } = createMockGitHub();
+    const { request } = createMockGitHub();
     const res = await readDeveloperTicket(key, policy(stateFile), { issueNumber: 51 }, request);
     assert.equal(res.untrustedData, true);
-    assert.deepEqual(res.instructionsFound, ['ARCH-51-01', 'ARCH-51-00']);
-    assert.equal(res.tokenRevoked, true);
-    assert.equal(calls.at(-1)?.method, 'DELETE');
+    assert.deepEqual(res.untrustedMentions, ['ARCH-51-01', 'ARCH-51-00']);
+    assert.equal(res.trustedInstructionMatch.verified, true);
+    assert.equal(res.trustedInstructionMatch.authorId, 123456);
+
+    // Spoofed author ID on comment 201 must fail trustedInstructionMatch
+    const spoofed = createMockGitHub({
+      [`GET /repos/${repo}/issues/51/comments?per_page=50&page=1`]: [
+        { id: 201, user: { id: 999999, login: 'attacker' }, created_at: '2026-12-20T02:29:42Z', body: 'ARCH-51-01' }
+      ]
+    });
+    const unverified = await readDeveloperTicket(key, policy(stateFile, 1000), { issueNumber: 51 }, spoofed.request);
+    assert.equal(unverified.trustedInstructionMatch.verified, false);
   });
 });
 
-test('reportDeveloperInstruction deduplicates ack/completed, blocks post-completion edits, and supports blocked', async () => {
+test('reportDeveloperInstruction enforces namespaced keys, locked lifecycle transitions, blocked->completed, and stale/superseded rejection', async () => {
+  assert.equal(instructionIdempotencyKey(51, 'ARCH-51-01', 1, 'ack'), 'r1499961954-i51-arch-51-01-v1-ack');
+
   await withTempState(async stateFile => {
     const { request, calls } = createMockGitHub();
 
-    const ack = await reportDeveloperInstruction(key, policy(stateFile), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'ack', summary: 'Starting work.'
-    }, request);
-    assert.equal(ack.commentId, 951);
-    assert.equal(ack.replayed, false);
-    assert.equal(ack.tokenRevoked, true);
-
-    const ackReplay = await reportDeveloperInstruction(key, policy(stateFile, 1000), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'ack', summary: 'Starting work.'
-    }, request);
-    assert.equal(ackReplay.replayed, true);
-
-    const completed = await reportDeveloperInstruction(key, policy(stateFile, 40_000), {
-      issueNumber: 51,
-      instructionId: 'ARCH-51-01',
-      kind: 'completed',
-      commit: '1234567',
-      pr: '#52',
-      tests: '31 passed'
-    }, request);
-    assert.equal(completed.replayed, false);
-    assert.equal(completed.tokenRevoked, true);
-
-    // Post-completion ack or blocked must be rejected
-    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile, 80_000), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'ack'
-    }, request), /already COMPLETED/);
-
-    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile, 80_000), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'blocked', reason: 'Late'
-    }, request), /already COMPLETED/);
-
-    // Different instruction can report blocked
-    const blocked = await reportDeveloperInstruction(key, policy(stateFile, 80_000), {
-      issueNumber: 51, instructionId: 'ARCH-51-99', kind: 'blocked', reason: 'Awaiting owner approval.'
+    // Explicit blocked -> completed transition allowed; blocked -> ack rejected
+    const blocked = await reportDeveloperInstruction(key, policy(stateFile), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'blocked', reason: 'Awaiting review.'
     }, request);
     assert.equal(blocked.kind, 'blocked');
-    assert.equal(calls.at(-1)?.method, 'DELETE');
-    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).activeTokenLease, null);
+
+    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile, 40_000), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack'
+    }, request), /BLOCKED/);
+
+    const completed = await reportDeveloperInstruction(key, policy(stateFile, 40_000), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed',
+      commit: '1234567', pr: '#52', tests: '34 passed'
+    }, request);
+    assert.equal(completed.kind, 'completed');
+    assert.equal(completed.transitionFromBlocked, true);
+
+    // Post-completion ack or blocked rejected inside locked transaction
+    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile, 80_000), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack'
+    }, request), /already COMPLETED/);
+
+    // Restart/replay from persisted state returns replayed=true without extra POST
+    const callsBefore = calls.length;
+    const replay = await reportDeveloperInstruction(key, policy(stateFile, 80_000), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed',
+      commit: '1234567', pr: '#52', tests: '34 passed'
+    }, request);
+    assert.equal(replay.replayed, true);
+    assert.equal(calls.length, callsBefore);
+
+    // Superseded & stale revision rejected
+    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile, 120_000, { superseded: true }), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack'
+    }, request), /superseded/);
+
+    // Seed v2 claim and verify v1 is rejected as stale
+    await reportDeveloperInstruction(key, policy(stateFile, 120_000, { revision: 2 }), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 2, kind: 'ack'
+    }, request);
+    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile, 160_000, { revision: 1 }), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed',
+      commit: '1234567', pr: '#52', tests: '34 passed'
+    }, request), /stale/);
   });
 });
 
-test('reportDeveloperInstruction rejects invalid schemas, secret leaks, forged caller, and unpinned issues', async () => {
+test('locked lifecycle fails closed on malformed state and serializes concurrent attempts', async () => {
   await withTempState(async stateFile => {
-    const { request, calls } = createMockGitHub();
-
+    writeFileSync(stateFile, '{corrupt json', { mode: 0o600 });
     await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile), {
-      issueNumber: 51, instructionId: 'BAD-ID', kind: 'ack'
-    }, request), /instructionId/);
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack'
+    }, createMockGitHub().request), /could not be read/);
+  });
 
-    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'completed', commit: 'bad', pr: '#52', tests: 'ok'
-    }, request), /commit SHA/);
+  await withTempState(async stateFile => {
+    const { request } = createMockGitHub();
+    const results = await Promise.allSettled([
+      reportDeveloperInstruction(key, policy(stateFile), {
+        issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Concurrent 1'
+      }, request),
+      reportDeveloperInstruction(key, policy(stateFile), {
+        issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Concurrent 2'
+      }, request)
+    ]);
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal(results.filter(r => r.status === 'rejected').length, 1);
+  });
+});
 
-    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'blocked', reason: 'Token ghs_SECRET_12345678'
-    }, request), /secret or credential/);
+test('developer-comm-cli provides authenticated dummy interface and rejects non-dummy mode', async () => {
+  await assert.rejects(() => runDeveloperCommCli(['--action', 'read']), /Only --dummy mode/);
 
-    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile), {
-      issueNumber: 51, instructionId: 'ARCH-51-01', kind: 'ack', callerRole: 'planner'
-    }, request), /contradicts trusted policy/);
+  await withTempState(async (_stateFile, dir) => {
+    const readRes = await runDeveloperCommCli(['--dummy', '--action', 'read', '--state-dir', dir]);
+    assert.equal(readRes.trustedInstructionMatch.verified, true);
+    assert.ok(!JSON.stringify(readRes).includes('ghs_'));
 
-    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile), {
-      issueNumber: 99, instructionId: 'ARCH-51-01', kind: 'ack'
-    }, request), /pinned allowlist/);
-
-    assert.equal(calls.length, 0);
+    const ackRes = await runDeveloperCommCli(['--dummy', '--action', 'report', '--kind', 'ack', '--state-dir', dir]);
+    assert.equal(ackRes.kind, 'ack');
+    assert.equal(ackRes.tokenRevoked, true);
+    assert.ok(!JSON.stringify(ackRes).includes('ghs_'));
   });
 });

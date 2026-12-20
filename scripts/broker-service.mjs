@@ -109,7 +109,7 @@ async function runDummyCommGate(stateFile) {
     if (method === 'GET' && path === '/repos/Morville-Studios/project-manager-agent/issues/41')
       return { number: 41, state: 'open', title: 'Dummy gate issue', body: 'Untrusted text', user: { login: 'adonisv79' } };
     if (method === 'GET' && path === '/repos/Morville-Studios/project-manager-agent/issues/41/comments?per_page=50&page=1')
-      return [{ id: 101, user: { login: 'adonisv79' }, created_at: '2026-12-18T12:00:00Z', body: 'Dummy comment ARCH-51-01' }];
+      return [{ id: 101, user: { id: 123456, login: 'adonisv79' }, created_at: '2026-12-18T12:00:00Z', body: 'Dummy comment ARCH-51-01' }];
     if (method === 'POST' && path === '/repos/Morville-Studios/project-manager-agent/issues/41/comments')
       return { id: 9001, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' } };
     if (method === 'DELETE' && path === '/installation/token') {
@@ -119,7 +119,17 @@ async function runDummyCommGate(stateFile) {
     throw new Error('Unexpected mock path');
   };
 
-  const trustedPolicy = buildTrustedServicePolicy([41], stateFile, now);
+  const trustedPolicy = {
+    ...buildTrustedServicePolicy([41], stateFile, now),
+    pinnedInstruction: {
+      instructionId: 'ARCH-51-01',
+      commentId: 101,
+      expectedAuthorId: 123456,
+      expectedAuthorLogin: 'adonisv79',
+      revision: 1,
+      superseded: false
+    }
+  };
 
   // 1. Negative: forged/mismatched assignment rejected without minting.
   let rejected = false;
@@ -128,9 +138,9 @@ async function runDummyCommGate(stateFile) {
   } catch (e) { rejected = e instanceof BrokerError; }
   if (!rejected || mintCount !== 0) throw new Error('Unassigned caller was not rejected before minting.');
 
-  // 2. Positive: bounded read of pinned/assigned discussion + instruction extraction + token revocation.
+  // 2. Positive: bounded read of pinned/assigned discussion + verified architect instruction + token revocation.
   const readRes = await readDeveloperTicket(pem, trustedPolicy, { issueNumber: 41 }, mockReq);
-  if (!readRes.untrustedData || readRes.comments.length !== 1 || !readRes.tokenRevoked || !readRes.instructionsFound.includes('ARCH-51-01'))
+  if (!readRes.untrustedData || readRes.comments.length !== 1 || !readRes.tokenRevoked || !readRes.trustedInstructionMatch.verified)
     throw new Error('Positive discussion read gate failed.');
 
   // 3. Negative: secret pattern rejected without minting.
@@ -155,14 +165,39 @@ async function runDummyCommGate(stateFile) {
   }, mockReq);
   if (!replay.replayed || replay.commentId !== 9001) throw new Error('Idempotent replay check failed.');
 
-  // 6. Positive: reusable instruction ack + replay on pinned #41.
+  // 6. Positive: reusable instruction ack + completed + negative post-completion/superseded checks.
   const ackRes = await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 40_000 }, {
-    issueNumber: 41, instructionId: 'ARCH-51-01', kind: 'ack', summary: 'Dummy ack.'
+    issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Dummy ack.'
   }, mockReq);
   if (ackRes.commentId !== 9001 || ackRes.replayed !== priorPosted || !ackRes.tokenRevoked)
     throw new Error('Instruction ack dummy gate failed.');
 
-  const expectedMints = priorPosted ? 1 : 3;
+  const compRes = await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 80_000 }, {
+    issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed',
+    commit: '1234567', pr: '#52', tests: 'dummy pass'
+  }, mockReq);
+  if (compRes.commentId !== 9001 || compRes.replayed !== priorPosted || !compRes.tokenRevoked)
+    throw new Error('Instruction completed dummy gate failed.');
+
+  rejected = false;
+  try {
+    await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 120_000 }, {
+      issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack'
+    }, mockReq);
+  } catch (e) { rejected = e instanceof BrokerError; }
+  if (!rejected) throw new Error('Post-completion ack was not rejected.');
+
+  rejected = false;
+  try {
+    await reportDeveloperInstruction(pem, {
+      ...trustedPolicy,
+      pinnedInstruction: { ...trustedPolicy.pinnedInstruction, superseded: true },
+      now: now + 120_000
+    }, { issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed', commit: '1234567', pr: '#52', tests: 'ok' }, mockReq);
+  } catch (e) { rejected = e instanceof BrokerError; }
+  if (!rejected) throw new Error('Superseded instruction was not rejected.');
+
+  const expectedMints = priorPosted ? 1 : 4;
   if (mintCount !== expectedMints || revokeCount !== expectedMints)
     throw new Error('Unexpected mock mint/revoke count: ' + mintCount + '/' + revokeCount);
 }
