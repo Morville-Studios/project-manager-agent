@@ -6,7 +6,8 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { consumeMilestoneGrant, runCoordinatedMilestone } from '../scripts/pm-coordinator.mjs';
+import { createIsolatedWorkspace, destroyIsolatedWorkspace } from '../scripts/isolated-workspace.mjs';
+import { consumeMilestoneGrant, deliverApprovedPatch, runCoordinatedMilestone } from '../scripts/pm-coordinator.mjs';
 import { runCoordinatorDaemon } from '../scripts/pm-daemon.mjs';
 import { approveAuthorization, enrollOwnerCredential, getAuthorization } from '../scripts/sec002-auth-core.mjs';
 
@@ -76,6 +77,7 @@ test('pm-coordinator runs ticket ingestion, Project #1 DAG planning, local mock 
       ollamaUrl: `http://127.0.0.1:${port}`,
       model: 'qwen3.8:27b-32k',
       targetPrefix: 'docs/examples/',
+      temporalHttpUrl: 'http://127.0.0.1:1',
       testRunner: wsDir => {
         const out = execFileSync('node', ['--test', 'test/sec002-auth-core.test.ts', 'test/broker-service.test.ts'], {
           cwd: wsDir,
@@ -139,6 +141,59 @@ test('pm-coordinator runs ticket ingestion, Project #1 DAG planning, local mock 
     assert.equal(consumed.consumed, true);
     assert.equal(consumed.scope.commitSha, result.commitSha);
 
+    const targetWs = createIsolatedWorkspace(process.cwd());
+    try {
+      assert.throws(() => deliverApprovedPatch({
+        authDbPath: authDb,
+        authId: grant.authId,
+        action: result.sec002Grant.action,
+        patchPath: result.patchPath,
+        targetRepoDir: targetWs.workspaceDir
+      }), /expected 'approved'/);
+
+      const res2 = await runCoordinatedMilestone({
+        repoDir: process.cwd(),
+        stateDir: join(dir, 'delivery'),
+        authDbPath: authDb,
+        issueNumber: 54,
+        ollamaUrl: `http://127.0.0.1:${port}`,
+        model: 'qwen3.8:27b-32k',
+        targetPrefix: 'docs/examples/',
+        temporalHttpUrl: 'http://127.0.0.1:1',
+        testRunner: wsDir => {
+          execFileSync('node', ['--test', 'test/broker-service.test.ts'], { cwd: wsDir, encoding: 'utf8' });
+          return { passed: true, exitCode: 0, summary: 'ok', outputTail: '' };
+        },
+        ticketSnapshot: { issue: { number: 54, title: 'Delivery Check', body: 'Apply patch' }, comments: [] }
+      });
+      const g2 = getAuthorization(authDb, res2.sec002Grant.authId);
+      const sd2 = Buffer.from('coord-assertion-' + g2.challenge);
+      approveAuthorization(authDb, {
+        authId: g2.authId,
+        credentialId: 'owner-coord-key',
+        clientDataChallenge: g2.challenge,
+        userVerified: true,
+        signCount: 2,
+        signedData: sd2,
+        signatureBase64Url: sign(null, sd2, privateKey).toString('base64url'),
+        expectedRpId: 'localhost',
+        actualRpId: 'localhost',
+        expectedOrigin: 'http://localhost:8787',
+        actualOrigin: 'http://localhost:8787'
+      });
+      const delivered = deliverApprovedPatch({
+        authDbPath: authDb,
+        authId: g2.authId,
+        action: res2.sec002Grant.action,
+        patchPath: res2.patchPath,
+        targetRepoDir: targetWs.workspaceDir
+      });
+      assert.equal(delivered.consumed, true);
+      assert.notEqual(delivered.deliveredHeadSha, targetWs.baseSha);
+    } finally {
+      destroyIsolatedWorkspace(targetWs.parentDir);
+    }
+
     // Verify batch DAG scheduling + daemon polling cycle
     const daemonDir = join(dir, 'daemon');
     const daemonRes = await runCoordinatorDaemon({
@@ -162,6 +217,7 @@ test('pm-coordinator runs ticket ingestion, Project #1 DAG planning, local mock 
         ollamaUrl: `http://127.0.0.1:${port}`,
         model: 'qwen3.8:27b-32k',
         targetPrefix: 'docs/examples/',
+        temporalHttpUrl: 'http://127.0.0.1:1',
         testRunner: wsDir => {
           execFileSync('node', ['--test', 'test/broker-service.test.ts'], { cwd: wsDir, encoding: 'utf8' });
           return { passed: true, exitCode: 0, summary: 'isolated broker test passed', outputTail: '' };

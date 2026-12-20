@@ -350,6 +350,53 @@ export function consumeMilestoneGrant({ authDbPath, authId, action, callerId = '
   return consumeAuthorization(authDbPath, { authId, action, callerId });
 }
 
+/**
+ * Controlled PR lifecycle delivery (#54): atomically consumes SEC-002 passkey approval,
+ * verifies the patch artifact exists, applies it cleanly onto targetRepoDir via `git am`,
+ * and optionally submits a non-draft or draft PR via `gh pr create`.
+ */
+export function deliverApprovedPatch({
+  authDbPath,
+  authId,
+  action,
+  patchPath,
+  targetRepoDir,
+  callerId = 'pm-integrator',
+  createPr = false,
+  prBase = 'main',
+  prHead,
+  prTitle
+}) {
+  if (!patchPath || !existsSync(patchPath)) fail('Verified patchPath is required for delivery.');
+  if (!targetRepoDir || !existsSync(targetRepoDir)) fail('Valid targetRepoDir is required.');
+  const consumed = consumeMilestoneGrant({ authDbPath, authId, action, callerId });
+
+  execFileSync('git', ['am', '--3way', resolve(patchPath)], {
+    cwd: targetRepoDir,
+    encoding: 'utf8',
+    timeout: 30_000
+  });
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: targetRepoDir,
+    encoding: 'utf8',
+    timeout: 10_000
+  }).trim();
+
+  let prUrl = null;
+  if (createPr) {
+    if (!prHead || !prTitle) fail('prHead and prTitle are required when createPr=true.');
+    prUrl = execFileSync('gh', [
+      'pr', 'create',
+      '--base', prBase,
+      '--head', prHead,
+      '--title', prTitle,
+      '--body', `Related to #${consumed.scope.issueNumber}. Verified commit ${consumed.scope.commitSha} via SEC-002 grant ${authId}.`
+    ], { cwd: targetRepoDir, encoding: 'utf8', timeout: 20_000 }).trim();
+  }
+
+  return { consumed: true, authId: consumed.authId, deliveredHeadSha: headSha, prUrl };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2);
   const flag = (name, def = '') => {
