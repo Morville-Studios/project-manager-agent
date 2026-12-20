@@ -1,9 +1,7 @@
 // Loopback-only Temporal Server Docker runtime & HTTP API visibility client (#54, #10).
 // Uses local cached temporalio/admin-tools image with persistent SQLite DB, zero paid services.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export class TemporalRuntimeError extends Error {}
@@ -111,13 +109,11 @@ export async function listWorkflowRecords(httpUrl, namespace = 'default', fetchI
 export async function startLocalTemporalDocker({
   containerName = defaultContainer,
   image = defaultImage,
-  stateDir = join(homedir(), '.local', 'state', 'project-manager-agent', 'temporal'),
+  volumeName = 'pma-temporal-data',
   grpcPort = 7233,
   httpPort = 7243,
   uiPort = 8233
 } = {}) {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  chmodSync(stateDir, 0o700);
   const httpUrl = `http://127.0.0.1:${httpPort}`;
   const current = await temporalHealth(httpUrl);
   if (current.reachable) return { started: false, alreadyRunning: true, httpUrl, uiUrl: `http://127.0.0.1:${uiPort}`, namespaces: current.namespaces };
@@ -128,7 +124,7 @@ export async function startLocalTemporalDocker({
     '-p', `127.0.0.1:${grpcPort}:7233`,
     '-p', `127.0.0.1:${httpPort}:7243`,
     '-p', `127.0.0.1:${uiPort}:8233`,
-    '-v', `${resolve(stateDir)}:/var/lib/temporal`,
+    '-v', `${volumeName}:/var/lib/temporal`,
     '--entrypoint', 'temporal',
     image,
     'server', 'start-dev',
