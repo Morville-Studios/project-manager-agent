@@ -390,7 +390,12 @@ export async function recoverLeaseAndRetryExhausted43(key, trustedPolicy, attest
     };
     state.recoveryReadLease = { operation: 'recovery_read', issueNumber: liveCommentGateConfig.issueNumber, startedAt: now };
     save(state);
-    return { lastPossibleMintAt };
+    return {
+      lastPossibleMintAt,
+      reservationStartedAt: now,
+      priorLeaseStartedAt: lease.startedAt,
+      priorClaimUpdatedAt: existing.updatedAt
+    };
   }, now);
 
   let token;
@@ -398,8 +403,14 @@ export async function recoverLeaseAndRetryExhausted43(key, trustedPolicy, attest
   let truncated = false;
   let failure;
   let revoked = false;
+  let preMintVerifiedFailure = false;
   try {
-    await verifyInstallationPermission(key, 'issues', 'write', request, now);
+    try {
+      await verifyInstallationPermission(key, 'issues', 'write', request, now);
+    } catch (permErr) {
+      preMintVerifiedFailure = true;
+      throw permErr;
+    }
     const minted = await mintVerifiedToken(key, { issues: 'read' }, { issues: 'read', metadata: 'read' }, request, now);
     token = minted.token;
     for (let page = 1; page <= maxCommentPages; page++) {
@@ -431,7 +442,7 @@ export async function recoverLeaseAndRetryExhausted43(key, trustedPolicy, attest
         failure = new BrokerError('Installation token revocation failed during recovery; treat token as live until expiry and escalate.');
       }
       token = undefined;
-    } else if (failure) {
+    } else if (failure && preMintVerifiedFailure) {
       withStateLock(stateFile, (state, save) => {
         state.recoveryReadLease = null;
         save(state);
@@ -452,8 +463,14 @@ export async function recoverLeaseAndRetryExhausted43(key, trustedPolicy, attest
 
   return withStateLock(stateFile, (state, save) => {
     const existing = state.claims[liveCommentGateConfig.idempotencyKey];
-    if (!existing || existing.status !== 'retry_exhausted' || !state.recoveryReservation)
-      deny('Recovery state changed concurrently before final commit.');
+    if (!existing || existing.status !== 'retry_exhausted' ||
+        existing.payloadHash !== expectedHash ||
+        existing.updatedAt !== preflight.priorClaimUpdatedAt ||
+        !state.recoveryReservation ||
+        state.recoveryReservation.key !== liveCommentGateConfig.idempotencyKey ||
+        state.recoveryReservation.startedAt !== preflight.reservationStartedAt ||
+        state.activeTokenLease?.startedAt !== preflight.priorLeaseStartedAt)
+      deny('Recovery state snapshot mismatch before final commit.');
 
     state.auditHistory.push({
       type: 'lease_and_retry_exhausted_recovery',

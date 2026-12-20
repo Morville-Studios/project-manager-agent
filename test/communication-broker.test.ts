@@ -626,10 +626,50 @@ test('recoverLeaseAndRetryExhausted43 enforces 65m conservative expiry, accepted
     const afterFail = inspectBrokerStateSummary(stateFile);
     assert.equal(afterFail.hasRecoveryReservation, true);
     assert.equal(afterFail.hasActiveTokenLease, true);
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).recoveryReadLease, null);
 
     await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
       ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
     }, createMockGitHub().request), /recovery reservation already exists/);
+  });
+
+  // 2b. Negative: mint uncertainty preserves recoveryReadLease AND recoveryReservation
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+    const mintUncMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': new Error('mint timeout')
+    });
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, mintUncMock.request), /recovery read check failed/);
+    const raw = JSON.parse(readFileSync(stateFile, 'utf8'));
+    assert.ok(raw.recoveryReadLease !== null);
+    assert.ok(raw.recoveryReservation !== null);
+    assert.ok(raw.activeTokenLease !== null);
+  });
+
+  // 2c. Negative: snapshot mismatch before final commit fails closed
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+    const mutateDuringReadMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': {
+        token: dummyToken, expires_at: new Date(recNow + 3600_000).toISOString(), permissions: { issues: 'read', metadata: 'read' }
+      },
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: () => {
+        const s = JSON.parse(readFileSync(stateFile, 'utf8'));
+        s.activeTokenLease.startedAt = now + 123;
+        writeFileSync(stateFile, JSON.stringify(s), { mode: 0o600 });
+        return [];
+      }
+    });
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, mutateDuringReadMock.request), /snapshot mismatch/);
+    assert.equal(inspectBrokerStateSummary(stateFile).issue43GateStatus, 'retry_exhausted');
   });
 
   // 3. Negative: truncated pagination stops and preserves lease without authorizing retry

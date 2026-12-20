@@ -204,11 +204,22 @@ fi
 if [[ "$mode" == --recover-lease-43 ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
   observed_exit="$(sudo -n systemctl show ai-box-broker-live-comment.service -p InactiveEnterTimestamp --value 2>/dev/null || true)"
-  printf 'Observed InactiveEnterTimestamp (if present): %s\n' "${observed_exit:-none}"
-  read -r -p 'Confirm last service exit timestamp (ISO/UTC, or Enter for observed): ' exit_input
-  exit_ts="${exit_input:-$observed_exit}"
-  [[ -n "$exit_ts" ]] || fail 'Confirmed service exit timestamp is required.'
-  exit_sec="$(date -u -d "$exit_ts" +%s 2>/dev/null)" || fail 'Invalid service exit timestamp.'
+  if [[ -z "$observed_exit" || "$observed_exit" == n/a ]]; then
+    observed_exit="$(sudo -n journalctl -u ai-box-broker-live-comment.service -o short-iso --no-pager -n 20 2>/dev/null |
+      awk '/Deactivated successfully\.|Failed with result/ {ts=$1} END {print ts}')"
+  fi
+  if [[ -n "$observed_exit" ]]; then
+    printf 'Verified systemd/journal service exit timestamp: %s\n' "$observed_exit"
+    read -r -p 'Type ACCEPT-EXIT to use verified exit timestamp (or anything else for conservative current-time fallback): ' exit_choice
+    if [[ "$exit_choice" == ACCEPT-EXIT ]]; then
+      exit_sec="$(date -u -d "$observed_exit" +%s 2>/dev/null)" || fail 'Invalid verified service exit timestamp.'
+    else
+      exit_sec="$(date -u +%s)"
+    fi
+  else
+    printf '%s\n' 'No verified systemd/journal termination timestamp found; using conservative current-time fallback.'
+    exit_sec="$(date -u +%s)"
+  fi
   [[ "$exit_sec" =~ ^[0-9]+$ ]] || fail 'Invalid parsed timestamp.'
   exit_ms=$(( exit_sec * 1000 ))
   read -r -p 'Attest accepted installation permissions and absence of #43 bot comment. Type RECOVER-LEASE-ISSUE-43: ' lease_approval
