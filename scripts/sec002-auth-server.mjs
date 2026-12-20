@@ -218,6 +218,11 @@ export function createSec002AuthServer(opts) {
         if (!originOk) return sendJson(res, 403, { error: 'Cross-origin POST rejected.' });
       }
 
+      if (opts.customHandler) {
+        const handled = await opts.customHandler(req, res, { url, sendJson, sendHtml, readJsonBody, actualOrigin });
+        if (handled) return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/') {
         return sendHtml(res, 200, renderApprovalHtml(rpName, rpId));
       }

@@ -6,6 +6,7 @@
   "engines": { "node": ">=22.18.0" },
   "scripts": {
     "setup": "node scripts/setup.ts",
+    "start": "node scripts/pm-dashboard.mjs",
     "setup:check": "node scripts/setup.ts --check",
     "setup:diagnose": "node scripts/setup.ts --diagnose",
     "setup:pilot": "node scripts/setup.ts --pilot",

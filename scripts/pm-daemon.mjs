@@ -5,7 +5,8 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, un
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { fetchOpenIssuesViaGh, runBatchCoordinatedQueue } from './pm-coordinator.mjs';
+import { runBatchCoordinatedQueue } from './pm-coordinator.mjs';
+import { loadOrSyncBoard } from './project-board-client.mjs';
 
 export class DaemonError extends Error {}
 function fail(reason) { throw new DaemonError(reason); }
@@ -46,9 +47,9 @@ export async function runCoordinatorDaemon({
 
   try {
     const queueLoader = loadQueue ?? (async () => {
-      const open = fetchOpenIssuesViaGh(10, repoDir);
+      const board = loadOrSyncBoard(resolvedState, { repoDir });
       return {
-        projectItems: open.map(i => ({ issueNumber: i.number, status: 'Backlog', priority: 'P1', size: 'M', dependsOn: [] })),
+        projectItems: Object.values(board.items),
         ticketsByIssue: {}
       };
     });
