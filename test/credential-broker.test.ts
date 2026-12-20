@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { verifyDeveloperInstallation, type BrokerRequest } from '../scripts/credential-broker.mjs';
+import { githubRequest, verifyDeveloperInstallation, type BrokerRequest } from '../scripts/credential-broker.mjs';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -80,4 +80,61 @@ test('mintVerifiedToken escalates revocation failure even when token scope valid
     '/installation/token': new Error(token)
   });
   await assert.rejects(() => verifyDeveloperInstallation(key, request, now), /revocation failed/);
+});
+test('githubRequest formats sanitized HTTP 403, HTTP 422, network failures, and redacts secrets', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      message: 'Resource not accessible by integration',
+      documentation_url: 'https://docs.github.com/rest/issues/comments'
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+    await assert.rejects(
+      () => githubRequest('POST', '/repos/Morville-Studios/project-manager-agent/issues/43/comments', 'ghs_SECRET_TOKEN_VALUE', { body: 'hi' }),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 403 on POST \/repos\/Morville-Studios\/project-manager-agent\/issues\/43\/comments: Resource not accessible by integration/);
+        assert.ok(!err.message.includes('ghs_SECRET_TOKEN_VALUE'));
+        assert.ok(!err.message.includes('documentation_url'));
+        return true;
+      }
+    );
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      message: 'The permissions requested are not granted to this installation.'
+    }), { status: 422, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+    await assert.rejects(
+      () => githubRequest('POST', '/app/installations/194305360/access_tokens', 'eyJ_JWT_SECRET_HEADER.payload.sig'),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 422 on POST \/app\/installations\/194305360\/access_tokens: The permissions requested are not granted to this installation\./);
+        assert.ok(!err.message.includes('eyJ_JWT_SECRET_HEADER'));
+        return true;
+      }
+    );
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      message: 'Bad token ghs_LEAKED_12345678 and Bearer supersecret999 and eyJhbGciOiJSUzI1NiJ9.aaaaaaaaaa.bbbbbbbbbb'
+    }), { status: 422 })) as typeof fetch;
+    await assert.rejects(
+      () => githubRequest('GET', '/installation/repositories?per_page=2', 'ghs_SECRET'),
+      (err: Error) => {
+        assert.match(err.message, /HTTP 422 on GET \/installation\/repositories:/);
+        assert.ok(!err.message.includes('ghs_LEAKED_12345678'));
+        assert.ok(!err.message.includes('supersecret999'));
+        assert.ok(!err.message.includes('eyJhbGciOiJSUzI1NiJ9'));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    globalThis.fetch = (async () => { throw new Error('connect ECONNREFUSED Bearer ghs_SHOULD_NOT_LEAK'); }) as typeof fetch;
+    await assert.rejects(
+      () => githubRequest('GET', '/app', 'jwt_secret'),
+      (err: Error) => {
+        assert.equal(err.message, 'GitHub broker request failed (network/timeout) on GET /app.');
+        assert.ok(!err.message.includes('ghs_SHOULD_NOT_LEAK'));
+        return true;
+      }
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

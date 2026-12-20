@@ -35,20 +35,28 @@ function appJwt(pem, now) {
  * @typedef {(method: 'GET' | 'POST' | 'DELETE', path: string, credential: string, body?: unknown) => Promise<any>} BrokerRequest
  */
 
-export async function githubRequest(method, path, credential, body) {
-  // Internal fixed-path API only. No user/model supplied URL or arbitrary proxy.
-  if (!/^\/(?:app|repos\/Morville-Studios\/project-manager-agent|installation)(?:\/|$)/.test(path))
-    deny('Unexpected broker endpoint.');
-  const response = await fetch(endpoint + path, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
-    headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': apiVersion,
-      Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-  if (!response.ok) deny('GitHub broker request failed with HTTP ' + response.status + '.');
-  if (method === 'DELETE') {
-    if (response.status !== 204) deny('Token revocation did not return the expected status.');
-    return null;
+const maxErrorBodyBytes = 4096;
+const maxErrorMessageLength = 160;
+const errorRedactPatterns = [
+  /gh[pousr]_[A-Za-z0-9_.-]{8,}/g,
+  /github_pat_[A-Za-z0-9_]{10,}/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g,
+  /Bearer\s+[A-Za-z0-9._-]{8,}/gi,
+  /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+];
+
+function sanitizeErrorMessage(raw) {
+  if (typeof raw !== 'string') return '';
+  let text = raw.replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s+/g, ' ').trim();
+  for (const pattern of errorRedactPatterns) {
+    text = text.replace(pattern, '[REDACTED]');
   }
-  if (!response.body) deny('Missing broker response.');
+  if (text.length > maxErrorMessageLength) text = text.slice(0, maxErrorMessageLength) + '...';
+  return text;
+}
+
+async function readBoundedBody(response, limitBytes) {
+  if (!response.body) return '';
   const reader = response.body.getReader();
   let size = 0;
   const chunks = [];
@@ -57,11 +65,48 @@ export async function githubRequest(method, path, credential, body) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > 1024 * 1024) deny('Broker response exceeded size limit.');
+      if (size > limitBytes) {
+        if (limitBytes === maxErrorBodyBytes) break;
+        deny('Broker response exceeded size limit.');
+      }
       chunks.push(Buffer.from(value));
     }
   } finally { await reader.cancel().catch(() => {}); }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export async function githubRequest(method, path, credential, body) {
+  // Internal fixed-path API only. No user/model supplied URL or arbitrary proxy.
+  if (!/^\/(?:app|repos\/Morville-Studios\/project-manager-agent|installation)(?:\/|$)/.test(path))
+    deny('Unexpected broker endpoint.');
+  const safePath = path.split('?')[0];
+  let response;
+  try {
+    response = await fetch(endpoint + path, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
+      headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': apiVersion,
+        Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  } catch (error) {
+    if (error instanceof BrokerError) throw error;
+    deny('GitHub broker request failed (network/timeout) on ' + method + ' ' + safePath + '.');
+  }
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const rawErr = await readBoundedBody(response, maxErrorBodyBytes);
+      if (rawErr) {
+        const parsed = JSON.parse(rawErr);
+        if (parsed && typeof parsed.message === 'string') detail = sanitizeErrorMessage(parsed.message);
+      }
+    } catch { /* ignore non-JSON or malformed error body */ }
+    deny('GitHub broker request failed with HTTP ' + response.status + ' on ' + method + ' ' + safePath + (detail ? ': ' + detail : '.'));
+  }
+  if (method === 'DELETE') {
+    if (response.status !== 204) deny('Token revocation did not return the expected status.');
+    return null;
+  }
+  if (!response.body) deny('Missing broker response.');
+  return JSON.parse(await readBoundedBody(response, 1024 * 1024));
 }
 
 function verifyApp(app) {

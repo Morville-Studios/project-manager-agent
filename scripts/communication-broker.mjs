@@ -256,6 +256,53 @@ export function clearRevocationEscalation(stateFile, attestation) {
 }
 
 /**
+ * Read-only categorical summary of persistent broker state.
+ * Never mutates state, clears leases, or exposes full state contents or hashes.
+ *
+ * @param {string} stateFile
+ */
+export function inspectBrokerStateSummary(stateFile) {
+  assertProtectedStatePaths(stateFile);
+  let state;
+  try {
+    state = normalizeState(JSON.parse(readFileSync(stateFile, 'utf8')));
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return {
+        exists: false,
+        claimCount: 0,
+        claimStatuses: {},
+        issue43GateStatus: null,
+        issue43RetriesRemaining: null,
+        auditHistoryCount: 0,
+        hasActiveTokenLease: false,
+        activeLeaseOperation: null,
+        hasRevocationEscalation: false
+      };
+    }
+    if (error instanceof BrokerError) throw error;
+    deny('Durable idempotency state could not be read.');
+  }
+  const claimStatuses = {};
+  for (const claim of Object.values(state.claims)) {
+    const status = typeof claim?.status === 'string' ? claim.status : 'unknown';
+    claimStatuses[status] = (claimStatuses[status] ?? 0) + 1;
+  }
+  const gateClaim = state.claims[liveCommentGateConfig.idempotencyKey];
+  return {
+    exists: true,
+    claimCount: Object.keys(state.claims).length,
+    claimStatuses,
+    issue43GateStatus: typeof gateClaim?.status === 'string' ? gateClaim.status : null,
+    issue43RetriesRemaining: Number.isSafeInteger(gateClaim?.retriesRemaining) ? gateClaim.retriesRemaining : null,
+    auditHistoryCount: state.auditHistory.length,
+    hasActiveTokenLease: Boolean(state.activeTokenLease),
+    activeLeaseOperation: typeof state.activeTokenLease?.operation === 'string' ? state.activeTokenLease.operation : null,
+    hasRevocationEscalation: Boolean(state.revocationEscalation?.active)
+  };
+}
+
+/**
  * Fixed one-time owner-operated recovery for the #43 HTTP 403 gate failure.
  * Pinned exclusively to issue #43 and liveCommentGateConfig; requires no active lease/escalation,
  * independently checks GitHub for an existing exact bot comment, requires explicit owner attestation
