@@ -135,8 +135,9 @@ export function runIsolatedTests(workspaceDir, opts = {}) {
     const summaryLine = stdout.split('\n').filter(l => /pass|fail|tests /i.test(l)).slice(-4).join(' | ');
     return { passed: true, exitCode: 0, summary: summaryLine || 'npm test passed', outputTail: stdout.slice(-2000) };
   } catch (error) {
-    const out = String(error?.stdout ?? '') + '\n' + String(error?.stderr ?? '');
-    return { passed: false, exitCode: error?.status ?? 1, summary: 'npm test failed', outputTail: out.slice(-2000) };
+    const raw = String(error?.stdout ?? '') + '\n' + String(error?.stderr ?? '');
+    const relevant = raw.split('\n').filter(l => !l.trimStart().startsWith('✔')).join('\n');
+    return { passed: false, exitCode: error?.status ?? 1, summary: 'npm test failed', outputTail: (relevant || raw).slice(-2000) };
   }
 }
 

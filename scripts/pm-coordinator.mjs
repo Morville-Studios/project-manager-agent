@@ -218,7 +218,7 @@ export async function runCoordinatedMilestone(opts) {
           ollamaUrl,
           role: 'developer',
           schema: roleSchemas.implement,
-          systemPrompt: 'You are the developer running in an isolated disposable git clone. Inspect existingFileContents and repoFiles, then produce clean, working implementation + unit test edits (up to 2 files) matching the instruction and addressing any previousFeedback. Never include secrets, external URLs, or touch protected paths. Return JSON matching the schema.',
+          systemPrompt: 'You are the developer running in an isolated disposable git clone. Inspect existingFileContents and repoFiles, then produce clean, working ESM (.mjs) + Node test (.test.ts using plain JS/erasable types with node:test and node:assert/strict, no TypeScript enums or parameter properties) edits matching the instruction and addressing any previousFeedback. Never include secrets, external URLs, or touch protected paths. Return JSON matching the schema.',
           userPayload: {
             taskId,
             attemptCount,
@@ -254,7 +254,7 @@ export async function runCoordinatedMilestone(opts) {
       qa: async ({ taskId, commitSha, diff, evidence: devEv, testsPassed, testOutputTail }) => {
         notifyBoard({ status: 'QA & Security Review', assignedAgent: 'qa' });
         if (testsPassed === false) {
-          return { verdict: 'FAIL', findings: `Isolated tests failed: ${String(testOutputTail).slice(-350)}` };
+          return { verdict: 'FAIL', findings: `Isolated tests failed: ${String(testOutputTail).slice(-700)}` };
         }
         const meta = taskMeta[taskId] ?? { title: taskId, targetFile: '', instruction: spec.title };
         const qa = await runRoleInference({

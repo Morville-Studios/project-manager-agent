@@ -21,7 +21,7 @@ function sanitizeDetail(text) {
   if (typeof text !== 'string') return '';
   let out = text.replace(/[\x00-\x1F\x7F]+/g, ' ').trim();
   for (const pattern of redactPatterns) out = out.replace(pattern, '[REDACTED]');
-  return out.length > 300 ? out.slice(0, 300) + '...' : out;
+  return out.length > 800 ? out.slice(0, 800) + '...' : out;
 }
 
 function assertProtectedStatePaths(stateFile) {
