@@ -108,9 +108,9 @@ async function api(path, body) {
   return data;
 }
 
-async function refreshAll() {
+async function refreshAll(forceSync = false) {
   const [board, runs, reqs, creds, tel] = await Promise.all([
-    api('/api/board'), api('/api/runs'), api('/api/requests'), api('/api/credentials'), api('/api/telemetry')
+    api('/api/board' + (forceSync ? '?force=1' : '')), api('/api/runs'), api('/api/requests'), api('/api/credentials'), api('/api/telemetry')
   ]);
 
   document.getElementById('boardMeta').textContent = board.mode + ' — ' + board.githubSyncNote;
@@ -187,7 +187,7 @@ document.getElementById('batchBtn').onclick = async () => {
   msg('Started batch SDLC queue across ' + res.readyCount + ' Ready issue(s).');
   await refreshAll();
 };
-document.getElementById('refreshBtn').onclick = () => refreshAll();
+document.getElementById('refreshBtn').onclick = () => refreshAll(true).then(() => msg('Synced board cleanly.'));
 
 document.getElementById('enrollBtn').onclick = async () => {
   try {
@@ -274,7 +274,14 @@ export function createPmDashboardServer(opts) {
       }
 
       if (req.method === 'GET' && url.pathname === '/api/board') {
-        const board = loadOrSyncBoard(stateDir, { repoDir, skipGitHub: opts.skipGitHub, issueFetcher: opts.issueFetcher });
+        const force = url.searchParams.get('force') === '1';
+        const board = loadOrSyncBoard(stateDir, {
+          repoDir,
+          skipGitHub: opts.skipGitHub,
+          issueFetcher: opts.issueFetcher,
+          syncTtlMs: 20_000,
+          force
+        });
         sendJson(res, 200, { ...board, statuses: project1Statuses });
         return true;
       }

@@ -2,7 +2,7 @@
 // Works seamlessly with zero sudo: uses live `gh api graphql` when `project` scope is granted,
 // or syncs real open GitHub issues (`gh issue list`) into a protected local `board-state.json` store.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { project1Agents, project1Statuses, reconcileProjectItems } from './github-event-router.mjs';
 
@@ -15,6 +15,12 @@ const defaultProjectNumber = 1;
 function ensureDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
+}
+
+function writeAtomicJson(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  renameSync(tmp, filePath);
 }
 
 /**
@@ -107,10 +113,15 @@ export function loadOrSyncBoard(stateDir, opts = {}) {
   ensureDir(stateDir);
   const boardFile = join(stateDir, 'board-state.json');
   const existing = existsSync(boardFile) ? JSON.parse(readFileSync(boardFile, 'utf8')) : { mode: 'local_synced_github', items: {} };
+  const syncTtlMs = opts.syncTtlMs ?? 0;
+  if (!opts.force && syncTtlMs > 0 && existing.updatedAt && (Date.now() - existing.updatedAt) < syncTtlMs && Object.keys(existing.items).length > 0) {
+    return { ...existing, reconciled: reconcileProjectItems(Object.values(existing.items)), boardFile };
+  }
 
   const probe = opts.skipGitHub ? { live: false, reason: 'offline' } : probeGitHubProject1(opts);
   let boardMode = 'local_synced_github';
   let githubProject = null;
+  let syncNote = probe.live ? 'Connected live to GitHub Project #1' : `Synced from open GitHub issues (${probe.reason})`;
 
   if (probe.live) {
     boardMode = 'live_github_project_v2';
@@ -125,25 +136,29 @@ export function loadOrSyncBoard(stateDir, opts = {}) {
       existing.items[String(item.issueNumber)] = { ...prev, ...item };
     }
   } else if (!opts.skipGitHub) {
-    const issues = (opts.issueFetcher ?? fetchGitHubOpenIssues)(30, opts.repoDir);
-    for (const iss of issues) {
-      const key = String(iss.number);
-      const prev = existing.items[key];
-      const priority = iss.labels?.some(l => /p0|critical/i.test(l.name)) ? 'P0' : (prev?.priority ?? 'P1');
-      existing.items[key] = prev
-        ? { ...prev, title: iss.title, url: iss.url, githubState: 'OPEN' }
-        : {
-            issueNumber: iss.number,
-            title: iss.title,
-            url: iss.url,
-            githubState: 'OPEN',
-            status: iss.number === 54 || iss.number === 56 ? 'Ready' : 'Backlog',
-            priority,
-            size: 'M',
-            assignedAgent: 'architect',
-            dependsOn: [],
-            updatedAt: Date.now()
-          };
+    try {
+      const issues = (opts.issueFetcher ?? fetchGitHubOpenIssues)(30, opts.repoDir);
+      for (const iss of issues) {
+        const key = String(iss.number);
+        const prev = existing.items[key];
+        const priority = iss.labels?.some(l => /p0|critical/i.test(l.name)) ? 'P0' : (prev?.priority ?? 'P1');
+        existing.items[key] = prev
+          ? { ...prev, title: iss.title, url: iss.url, githubState: 'OPEN' }
+          : {
+              issueNumber: iss.number,
+              title: iss.title,
+              url: iss.url,
+              githubState: 'OPEN',
+              status: iss.number === 54 || iss.number === 56 ? 'Ready' : 'Backlog',
+              priority,
+              size: 'M',
+              assignedAgent: 'architect',
+              dependsOn: [],
+              updatedAt: Date.now()
+            };
+      }
+    } catch {
+      syncNote = 'Using cached board (GitHub sync deferred)';
     }
   }
 
@@ -151,12 +166,12 @@ export function loadOrSyncBoard(stateDir, opts = {}) {
   const reconciled = reconcileProjectItems(allItems);
   const state = {
     mode: boardMode,
-    githubSyncNote: probe.live ? 'Connected live to GitHub Project #1' : `Synced from open GitHub issues (${probe.reason})`,
+    githubSyncNote: syncNote,
     githubProject,
     updatedAt: Date.now(),
     items: existing.items
   };
-  writeFileSync(boardFile, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  writeAtomicJson(boardFile, state);
   return { ...state, reconciled, boardFile };
 }
 
@@ -231,6 +246,6 @@ export function moveBoardItem(stateDir, issueNumber, patch = {}, opts = {}) {
   }
 
   state.updatedAt = Date.now();
-  writeFileSync(boardFile, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  writeAtomicJson(boardFile, state);
   return { item: updated, upstreamSynced, boardFile };
 }
