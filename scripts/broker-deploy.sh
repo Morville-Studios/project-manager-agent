@@ -5,7 +5,7 @@ export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
 mode="${1:---prepare}"
-[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 || "$mode" == --recover-lease-43 || "$mode" == --inspect-state ) ]] || fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, or --inspect-state.'
+[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 || "$mode" == --recover-lease-43 || "$mode" == --ticket-comm || "$mode" == --inspect-state ) ]] || fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state.'
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
@@ -201,6 +201,40 @@ if ! sudo -n test -f "$credential"; then
   printf '%s\n' 'Encrypted credential provisioned. Retain/remove the downloaded plaintext under owner-controlled recovery policy; never upload or commit it.'
 fi
 [[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
+if [[ "$mode" == --ticket-comm ]]; then
+  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
+  read -r -p 'Confirm owner-operated assigned-ticket broker action. Type TICKET-COMM: ' ticket_approval
+  [[ "$ticket_approval" == TICKET-COMM ]] || fail 'Ticket communication not approved.'
+  read -r -p 'Assigned issue number (e.g. 51): ' ticket_issue
+  [[ "$ticket_issue" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid issue number.'
+  read -r -p 'Instruction ID (e.g. ARCH-51-03): ' ticket_inst
+  [[ "$ticket_inst" =~ ^ARCH-[A-Z0-9-]{3,40}$ ]] || fail 'Invalid instruction ID.'
+  read -r -p 'Architect instruction comment ID: ' ticket_cid
+  [[ "$ticket_cid" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid comment ID.'
+  read -r -p 'Instruction revision [1]: ' ticket_rev
+  ticket_rev="${ticket_rev:-1}"
+  [[ "$ticket_rev" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid revision.'
+  read -r -p 'Action (read, ack, completed, or blocked): ' ticket_action
+  extra_env=()
+  case "$ticket_action" in
+    read) ;;
+    ack) read -r -p 'Acknowledgement summary: ' t_summary; extra_env+=(--setenv="TICKET_SUMMARY=$t_summary");;
+    completed)
+      read -r -p 'Commit SHA (7-40 hex): ' t_commit
+      read -r -p 'PR reference (#N or URL): ' t_pr
+      read -r -p 'Test summary: ' t_tests
+      extra_env+=(--setenv="TICKET_COMMIT=$t_commit" --setenv="TICKET_PR=$t_pr" --setenv="TICKET_TESTS=$t_tests");;
+    blocked) read -r -p 'Blocker reason: ' t_reason; extra_env+=(--setenv="TICKET_REASON=$t_reason");;
+    *) fail 'Invalid action.';;
+  esac
+  sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
+    -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
+    --setenv="TICKET_ACTION=$ticket_action" --setenv="TICKET_ISSUE=$ticket_issue" \
+    --setenv="TICKET_INSTRUCTION=$ticket_inst" --setenv="TICKET_COMMENT_ID=$ticket_cid" \
+    --setenv="TICKET_REVISION=$ticket_rev" "${extra_env[@]}" \
+    -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --ticket-comm
+  exit 0
+fi
 if [[ "$mode" == --recover-lease-43 ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
   observed_exit="$(sudo -n systemctl show ai-box-broker-live-comment.service -p InactiveEnterTimestamp --value 2>/dev/null || true)"

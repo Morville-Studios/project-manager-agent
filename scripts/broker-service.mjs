@@ -6,7 +6,7 @@ import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
 import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion, recoverGate43AfterHttp403, recoverLeaseAndRetryExhausted43, summarizeBrokerStateText } from './communication-broker.mjs';
-import { readDeveloperTicket, reportDeveloperInstruction } from './developer-comm.mjs';
+import { readDeveloperTicket, reportDeveloperInstruction, trustedArchitectIdentity } from './developer-comm.mjs';
 
 function assertCleanEnvironment() {
   for (const name of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
@@ -206,7 +206,8 @@ async function main() {
   const [mode, port, ...extra] = process.argv.slice(2);
   if (extra.length ||
       (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' &&
-       mode !== '--verify-comment' && mode !== '--recover-comment-43' && mode !== '--recover-lease-43' && mode !== '--inspect-state') ||
+       mode !== '--verify-comment' && mode !== '--recover-comment-43' && mode !== '--recover-lease-43' &&
+       mode !== '--ticket-comm' && mode !== '--inspect-state') ||
       (mode !== '--self-test' && port !== undefined))
     throw new Error('Invalid service mode.');
   checkIdentity();
@@ -254,6 +255,52 @@ async function main() {
         ownerConfirmedServiceExitAt: exitAt
       });
       console.log('PASS: Owner-operated #43 lease recovery; sanitized receipt: ' + JSON.stringify(receipt));
+    } else if (mode === '--ticket-comm') {
+      if (key.equals(Buffer.from(dummy))) throw new Error('Real ticket communication cannot use dummy credential.');
+      const action = process.env.TICKET_ACTION;
+      const issueNumber = Number(process.env.TICKET_ISSUE);
+      const instructionId = process.env.TICKET_INSTRUCTION ?? '';
+      const commentId = Number(process.env.TICKET_COMMENT_ID);
+      const revision = Number(process.env.TICKET_REVISION ?? '1');
+      if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0 || !Number.isSafeInteger(commentId) || commentId <= 0)
+        throw new Error('Valid TICKET_ISSUE and TICKET_COMMENT_ID required.');
+      const stateFile = resolveProtectedStateFile(mode);
+      const trustedPolicy = Object.freeze({
+        ...buildTrustedServicePolicy([issueNumber], stateFile),
+        pinnedInstruction: Object.freeze({
+          instructionId,
+          commentId,
+          expectedAuthorId: trustedArchitectIdentity.authorId,
+          expectedAuthorLogin: trustedArchitectIdentity.authorLogin,
+          revision,
+          superseded: false
+        })
+      });
+      if (action === 'read') {
+        const res = await readDeveloperTicket(key, trustedPolicy, { issueNumber });
+        console.log('PASS: Ticket read verified; sanitized receipt: ' + JSON.stringify({
+          issueNumber: res.issue.number,
+          untrustedData: res.untrustedData,
+          trustedInstructionMatch: res.trustedInstructionMatch,
+          untrustedMentions: res.untrustedMentions,
+          commentsCount: res.comments.length,
+          tokenRevoked: res.tokenRevoked
+        }));
+      } else {
+        const receipt = await reportDeveloperInstruction(key, trustedPolicy, {
+          issueNumber,
+          instructionId,
+          revision,
+          kind: action,
+          verifyBeforeReport: true,
+          summary: process.env.TICKET_SUMMARY,
+          commit: process.env.TICKET_COMMIT,
+          pr: process.env.TICKET_PR,
+          tests: process.env.TICKET_TESTS,
+          reason: process.env.TICKET_REASON
+        });
+        console.log('PASS: Ticket report verified; sanitized receipt: ' + JSON.stringify(receipt));
+      }
     } else {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const stateFile = resolveProtectedStateFile(mode);
