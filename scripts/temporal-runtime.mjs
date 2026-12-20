@@ -124,7 +124,7 @@ export async function startLocalTemporalDocker({
     '-p', `127.0.0.1:${grpcPort}:7233`,
     '-p', `127.0.0.1:${httpPort}:7243`,
     '-p', `127.0.0.1:${uiPort}:8233`,
-    '-v', `${volumeName}:/var/lib/temporal`,
+    '-v', `${volumeName}:/home/temporal`,
     '--entrypoint', 'temporal',
     image,
     'server', 'start-dev',
@@ -132,7 +132,7 @@ export async function startLocalTemporalDocker({
     '--port', '7233',
     '--http-port', '7243',
     '--ui-port', '8233',
-    '--db-filename', '/var/lib/temporal/temporal.db'
+    '--db-filename', '/home/temporal/temporal.db'
   ], { encoding: 'utf8', timeout: 20_000 });
 
   for (let i = 0; i < 40; i++) {
