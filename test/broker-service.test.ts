@@ -26,6 +26,13 @@ test('broker-deploy.sh uses valid systemd-run --setenv syntax instead of SetEnvi
   assert.ok(!script.includes('SetEnvironment='));
   assert.ok(script.includes('--setenv="OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms"'));
 });
+test('broker-deploy.sh allows clean named local branches and requires branch+commit confirmation at DEPLOY prompt', () => {
+  const script = readFileSync(new URL('../scripts/broker-deploy.sh', import.meta.url), 'utf8');
+  assert.ok(!script.includes('Use reviewed merged main.'));
+  assert.ok(script.includes('git -C "$repo" rev-parse --verify HEAD'));
+  assert.ok(script.includes('status --porcelain --untracked-files=no'));
+  assert.ok(script.includes('Type DEPLOY to approve the root-owned deployment of ${current_branch} (${short_sha}): '));
+});
 test('runDummyCommGate passes two consecutive invocations (initial run + restart/replay after completion)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pma-dummy-restart-'));
   chmodSync(dir, 0o700);

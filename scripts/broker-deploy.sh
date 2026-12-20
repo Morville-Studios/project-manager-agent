@@ -9,8 +9,10 @@ mode="${1:---prepare}"
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
-[[ "$(git -C "$repo" branch --show-current)" == main ]] || fail 'Use reviewed merged main.'
-[[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || fail 'Tracked checkout changes present; review before deployment.'
+current_branch="$(git -C "$repo" branch --show-current)"
+[[ -n "$current_branch" ]] || fail 'Use a named local branch or main; detached HEAD is not supported.'
+head_sha="$(git -C "$repo" rev-parse --verify HEAD)"
+[[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || fail 'Tracked checkout changes present; review and commit before deployment.'
 for tool in sudo systemd-run systemd-creds systemctl systemd-analyze realpath stat getent; do
   command -v "$tool" >/dev/null || fail 'Required local tool missing.'
 done
@@ -83,9 +85,13 @@ if [[ "$mode" == --inspect-state ]]; then
     "$node" "$dest/broker-service.mjs" --inspect-state
   exit 0
 fi
-printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
+short_sha="${head_sha:0:12}"
+if [[ "$current_branch" != main ]]; then
+  printf 'WARNING: Deploying unmerged local branch %s (commit %s), not main.\n' "$current_branch" "$head_sha"
+fi
+printf '%s\n' "Use only a reviewed checkout (${current_branch} @ ${short_sha}). This installs root-owned broker modules and runs a transient dummy service." \
   'No worker credentials, background service or write token will be created.'
-read -r -p 'Type DEPLOY to approve the root-owned deployment: ' approval
+read -r -p "Type DEPLOY to approve the root-owned deployment of ${current_branch} (${short_sha}): " approval
 [[ "$approval" == DEPLOY ]] || fail 'Deployment not approved.'
 read -r -p 'Encryption profile: type TPM2 (preferred) or HOST (standard, weaker offline theft protection): ' profile_choice
 store=/etc/credstore.encrypted/project-manager-agent
