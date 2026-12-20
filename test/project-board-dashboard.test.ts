@@ -52,7 +52,10 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
     model: 'qwen3.8:27b-32k',
     targetPrefix: 'docs/examples/',
     skipGitHub: true,
-    issueFetcher: () => [{ number: 54, title: 'Umbrella SDLC', url: 'https://example.test/54', labels: [{ name: 'P0' }] }],
+    issueFetcher: () => [
+      { number: 54, title: 'Umbrella SDLC', url: 'https://example.test/54', labels: [{ name: 'P0' }] },
+      { number: 70, title: 'Normal SDLC Task', url: 'https://example.test/70', labels: [{ name: 'P1' }] }
+    ],
     testRunner: () => ({ passed: true, exitCode: 0, summary: '52 passed', outputTail: '' })
   });
   const addr = await srv.listen(0);
@@ -64,11 +67,18 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
     assert.equal(uiRes.status, 200);
     assert.ok((await uiRes.text()).includes('AI-BOX SDLC Command Center'));
 
-    // 2. Move card & update priority on 8-column board
+    // 2. Reject queuing #54 into Ready; allow normal task #70 into Ready
+    const blockedUmbrellaMove = await fetch(baseUrl + '/api/board/move', {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ issueNumber: 54, status: 'Ready' })
+    });
+    assert.equal(blockedUmbrellaMove.status, 400);
+
     const moveRes = await fetch(baseUrl + '/api/board/move', {
       method: 'POST',
       headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ issueNumber: 54, status: 'Ready', priority: 'P0', assignedAgent: 'architect' })
+      body: JSON.stringify({ issueNumber: 70, status: 'Ready', priority: 'P0', assignedAgent: 'architect' })
     });
     assert.equal(moveRes.status, 200);
     const moved = await moveRes.json();
@@ -81,7 +91,7 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
       headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ticketsByIssue: {
-          54: { issue: { number: 54, title: 'Batch 54', body: 'Create docs/examples/dash-demo.md cleanly.' }, comments: [] }
+          70: { issue: { number: 70, title: 'Batch 70', body: 'Create docs/examples/dash-demo.md cleanly.' }, comments: [] }
         }
       })
     });
@@ -113,6 +123,14 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
     // Card auto-moved to Awaiting Merging!
     const boardAfter = await (await fetch(baseUrl + '/api/board')).json();
     assert.equal(boardAfter.items['55'].status, 'Awaiting Merging');
+
+    // Also verify unapproved grant is rejected (passkey authorization enforcement)
+    const unapprovedDeliver = await fetch(baseUrl + '/api/runs/deliver', {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ authId: run.result.sec002Grant.authId })
+    });
+    assert.equal(unapprovedDeliver.status, 400);
 
     // 4. Approve SEC-002 grant and deliver via UI API -> moves card to Done!
     const authId = run.result.sec002Grant.authId;

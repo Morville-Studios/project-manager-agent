@@ -2,7 +2,7 @@
 // Clones into tmpdir(), strips origin remote so pushes are impossible, restricts edits
 // to non-protected relative paths, runs bounded npm test, and captures commit SHA + diff.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 
@@ -13,6 +13,7 @@ const forbiddenPrefixes = [
   '.git',
   '.github',
   '.ai-box',
+  'node_modules',
   'scripts/broker-',
   'scripts/credential-',
   'scripts/sec002-',
@@ -76,6 +77,10 @@ export function createIsolatedWorkspace(sourceRepoDir) {
   git(workspaceDir, ['remote', 'remove', 'origin']);
   git(workspaceDir, ['config', 'user.name', 'Ultron Morville']);
   git(workspaceDir, ['config', 'user.email', 'ultron.morville@gmail.com']);
+  const srcNodeModules = join(resolve(sourceRepoDir), 'node_modules');
+  if (existsSync(srcNodeModules) && !existsSync(join(workspaceDir, 'node_modules'))) {
+    symlinkSync(srcNodeModules, join(workspaceDir, 'node_modules'), 'dir');
+  }
   const baseSha = git(workspaceDir, ['rev-parse', 'HEAD']);
   return { parentDir: parent, workspaceDir, baseSha };
 }

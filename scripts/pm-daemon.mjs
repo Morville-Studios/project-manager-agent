@@ -6,7 +6,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runBatchCoordinatedQueue } from './pm-coordinator.mjs';
-import { loadOrSyncBoard } from './project-board-client.mjs';
+import { loadOrSyncBoardAsync } from './project-board-client.mjs';
+import { pollAndDispatchReadyQueue } from './temporal-dispatch.mjs';
 
 export class DaemonError extends Error {}
 function fail(reason) { throw new DaemonError(reason); }
@@ -47,7 +48,12 @@ export async function runCoordinatorDaemon({
 
   try {
     const queueLoader = loadQueue ?? (async () => {
-      const board = loadOrSyncBoard(resolvedState, { repoDir });
+      const board = await loadOrSyncBoardAsync(resolvedState, {
+        repoDir,
+        plannerApp: runOpts.plannerApp,
+        allowTemporaryGhCli: runOpts.allowTemporaryGhCli,
+        force: true
+      });
       return {
         projectItems: Object.values(board.items),
         ticketsByIssue: {}
@@ -55,22 +61,45 @@ export async function runCoordinatorDaemon({
     });
 
     for (let cycle = 1; cycle <= maxCycles; cycle++) {
-      const { projectItems, ticketsByIssue } = await queueLoader(cycle);
-      const batch = await runBatchCoordinatedQueue({
-        ...runOpts,
-        repoDir,
-        stateDir: resolvedState,
-        projectItems,
-        ticketsByIssue
-      });
-      const snapshot = {
-        cycle,
-        at: Date.now(),
-        readyQueueCount: batch.plan.readyQueue.length,
-        executedIssues: batch.executedIssues,
-        readyForReviewCount: batch.readyForReviewCount,
-        escalatedCount: batch.escalatedCount
-      };
+      let snapshot;
+      if (runOpts.temporalAddress && !loadQueue) {
+        const polled = await pollAndDispatchReadyQueue({
+          stateDir: resolvedState,
+          repoDir,
+          temporalAddress: runOpts.temporalAddress,
+          plannerApp: runOpts.plannerApp,
+          allowTemporaryGhCli: runOpts.allowTemporaryGhCli,
+          waitForResult: runOpts.waitForResult ?? true
+        });
+        snapshot = {
+          cycle,
+          at: Date.now(),
+          readyQueueCount: polled.readyCount,
+          skippedUmbrella: polled.skippedUmbrella,
+          executedIssues: polled.dispatched.map(d => d.issueNumber),
+          skippedDuplicates: polled.skippedDuplicates.length,
+          readyForReviewCount: polled.dispatched.filter(d => d.status === 'completed').length,
+          escalatedCount: polled.dispatched.filter(d => d.status === 'escalated').length
+        };
+      } else {
+        const { projectItems, ticketsByIssue } = await queueLoader(cycle);
+        const batch = await runBatchCoordinatedQueue({
+          ...runOpts,
+          repoDir,
+          stateDir: resolvedState,
+          projectItems,
+          ticketsByIssue
+        });
+        snapshot = {
+          cycle,
+          at: Date.now(),
+          readyQueueCount: batch.plan.dispatchableReadyQueue.length,
+          skippedUmbrella: batch.skippedUmbrellaIssues,
+          executedIssues: batch.executedIssues,
+          readyForReviewCount: batch.readyForReviewCount,
+          escalatedCount: batch.escalatedCount
+        };
+      }
       cycles.push(snapshot);
       writeFileSync(statusFile, JSON.stringify({ running: cycle < maxCycles, lastCycle: snapshot, totalCycles: cycle }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
       if (cycle < maxCycles && intervalMs > 0) {

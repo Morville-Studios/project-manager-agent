@@ -199,7 +199,16 @@ export function reconcileProjectItems(items) {
       readyQueue.push(item);
     }
   }
-  return { totalItems: byIssue.size, readyQueue, items: [...byIssue.values()] };
+  const excludedUmbrellaIssues = readyQueue
+    .filter(i => nonDispatchableUmbrellaIssues.has(i.issueNumber))
+    .map(i => i.issueNumber);
+  const dispatchableReadyQueue = readyQueue.filter(i => !nonDispatchableUmbrellaIssues.has(i.issueNumber));
+  return { totalItems: byIssue.size, readyQueue, dispatchableReadyQueue, excludedUmbrellaIssues, items: [...byIssue.values()] };
+}
+
+export const nonDispatchableUmbrellaIssues = Object.freeze(new Set([54, 56]));
+export function isDispatchableDevelopmentIssue(issueNumber) {
+  return Number.isSafeInteger(issueNumber) && issueNumber > 0 && !nonDispatchableUmbrellaIssues.has(issueNumber);
 }
 
 /**
