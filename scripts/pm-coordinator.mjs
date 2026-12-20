@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ingestIssueEvents, reconcileProjectItems } from './github-event-router.mjs';
+import { ingestIssueEvents, isDispatchableDevelopmentIssue, reconcileProjectItems } from './github-event-router.mjs';
 import { applyBoundedWorkspaceEdits, createIsolatedWorkspace, destroyIsolatedWorkspace, runIsolatedTests } from './isolated-workspace.mjs';
 import { roleSchemas, runRoleInference, selectInstalledQwenModel } from './local-model-runner.mjs';
 import { runLocalMilestoneCoordination } from './local-orchestrator.mjs';
@@ -104,6 +104,9 @@ export async function runCoordinatedMilestone(opts) {
 
   const issueNumber = opts.issueNumber;
   if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) fail('Valid issueNumber is required.');
+  if (!isDispatchableDevelopmentIssue(issueNumber) && !opts.allowUmbrellaManual) {
+    fail(`Umbrella/subordinate issue #${issueNumber} cannot be dispatched as an independent duplicate development assignment.`);
+  }
 
   const routerStateFile = join(stateDir, `router-issue-${issueNumber}.json`);
   const orchStateFile = join(stateDir, `milestone-issue-${issueNumber}.json`);
@@ -319,6 +322,9 @@ export async function runCoordinatedMilestone(opts) {
       };
       writeFileSync(join(stateDir, `evidence-issue-${issueNumber}.json`), JSON.stringify({
         evidence,
+        baseSha: ws.baseSha,
+        commitSha: latestCommitSha,
+        changedFiles: action.changedFiles,
         projectPlan,
         patchPath,
         temporalWorkflow,
@@ -386,7 +392,7 @@ export async function runCoordinatedMilestone(opts) {
 export async function runBatchCoordinatedQueue({ projectItems, ticketsByIssue, ...runOpts }) {
   const plan = reconcileProjectItems(projectItems);
   const priorityOrder = { P0: 0, P1: 1, P2: 2, P3: 3 };
-  const sortedReady = [...plan.readyQueue].sort((a, b) =>
+  const sortedReady = [...plan.dispatchableReadyQueue].sort((a, b) =>
     (priorityOrder[a.priority] ?? 9) - (priorityOrder[b.priority] ?? 9) || a.issueNumber - b.issueNumber
   );
 
@@ -401,6 +407,7 @@ export async function runBatchCoordinatedQueue({ projectItems, ticketsByIssue, .
   }
   return {
     plan,
+    skippedUmbrellaIssues: plan.excludedUmbrellaIssues,
     executedIssues: results.map(r => r.issueNumber),
     readyForReviewCount: results.filter(r => r.status === 'ready_for_chief_review').length,
     escalatedCount: results.filter(r => r.status === 'escalated').length,
@@ -504,6 +511,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const stateDir = flag('--state-dir', join(homedir(), '.local', 'state', 'project-manager-agent'));
   const targetPrefix = flag('--target-prefix', '');
   const model = flag('--model') || undefined;
+  const allowUmbrellaManual = args.includes('--allow-umbrella');
   const temporalHttpUrl = flag('--temporal-url') || undefined;
   const requireTemporal = args.includes('--require-temporal');
   const pauseAfterRaw = flag('--pause-after');
@@ -517,6 +525,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     stateDir,
     targetPrefix,
     model,
+    allowUmbrellaManual,
     temporalHttpUrl,
     requireTemporal,
     pauseAfterTasks

@@ -1,0 +1,28 @@
+# Open Issue Reconciliation Matrix (`#54` Delivery Package)
+
+Reconciles all **20** currently open GitHub issues (`#1`–`#56`) against merged PRs (`#14`–`#57`) and the `feat/54-temporal-board-automation` integration package. Prevents reimplementing completed work and excludes umbrella `#54` / `#56` from duplicate coding assignments.
+
+## Status Summary (All 20 Open Issues)
+
+| Issue | Title | Classification | Merged PR / Code Evidence | Genuinely Outstanding Work |
+| --- | --- | --- | --- | --- |
+| `#1` | Bootstrap: protect default branch & verify change control | **Completed (Ruleset / Config docs)** | Ruleset hardening merged in PR `#14`; repository setup documented in `docs/repository-setup.md` | Close after owner verifies final `main` ruleset settings in GitHub UI. |
+| `#4` | Design threat model and authenticated milestone authorization | **Completed (Design)** | `docs/security/threat-model.md` (`T01`–`T12`, `SEC-001`, `SEC-002`, `GOV-001`–`GOV-004`) | None (design delivered). |
+| `#6` | Design and verify GitHub team and automation permission mapping | **Partially Completed** | Team/App identity docs merged in PR `#15`, PR `#16`, PR `#17`, `GOV-008.md` | Owner GitHub UI provisioning of `morville-agent-planner`, `qa`, `security`, `integrator` App installations. |
+| `#8` | Establish contribution standards and mandatory PR traceability | **Completed (Baseline)** | `CONTRIBUTING.md`, `SECURITY.md`, `AGENTS.md`, `GOV-005.md` | Automated CI trace enforcement optional follow-up. |
+| `#10` | Design hybrid GitHub Actions and Temporal policy enforcement | **Completed / Integrated** | `GOV-006`, `scripts/temporal-runtime.mjs`, `scripts/temporal-workflows.mjs`, `scripts/temporal-dispatch.mjs` (`@temporalio/*` SDK) | None for local AI-BOX orchestration; optional GHA check provenance follow-up. |
+| `#12` | Document and verify native GitHub security configuration | **Partially Completed** | PR `#14`, `docs/repository-setup.md` | Owner screenshot/check confirmation of native Dependabot / code scanning settings in GitHub UI. |
+| `#18` | Standardize AI-BOX terminology in public documentation | **Completed** | PR `#19` + PR `#36` | None. |
+| `#20` | Establish AI-BOX credential protection and recovery profiles | **Completed** | `SEC-003.md`, PR `#21`, PR `#22`, PR `#30`, PR `#36` | None (`HOST` and `TPM2` profiles verified). |
+| `#23` | Implement automation-first AI-BOX setup CLI | **Completed** | `scripts/setup.ts`, PR `#25`, PR `#26`, PR `#28` | None. |
+| `#24` | Pilot: assigned local Qwen setup checklist and draft PR | **Obsolete / Superseded (Pilot Done)** | PR `#27`, read-only App verification against `#24` in `credential-broker.mjs` | Ready to close once final live pilot bookkeeping is complete. |
+| `#29` | Implement deterministic developer credential broker and automated isolation gate | **Completed** | `scripts/credential-broker.mjs`, `scripts/broker-check.sh`, PR `#30` | None. |
+| `#31` | Deploy owner-operated developer broker service and read-only App bootstrap | **Completed** | `scripts/broker-service.mjs`, `scripts/broker-deploy.sh`, `docs/ai-box-setup.md`, `docs/security/credential-rotation.md`, PR `#32`–`#36` | None. |
+| `#37` | Design independent passkey owner authorization and action binding | **Completed + Implemented (`SEC-002`)** | Design in PR `#38` (`SEC-002.md`); runtime in `scripts/sec002-auth-core.mjs`, `scripts/webauthn-cbor.mjs`, `scripts/sec002-auth-server.mjs` | Owner enrolls passkey in UI and configures optional remote HTTPS tunnel hostname (`--rp-id` / `--origin`). |
+| `#39` | Design restricted agent GitHub communication and project assignment access | **Completed + Implemented (`GOV-008`)** | Design in PR `#40` (`GOV-008.md`); runtime in `scripts/planner-broker.mjs`, `scripts/project-board-client.mjs`, `scripts/github-event-router.mjs` | Owner App grant for `morville-agent-planner` on Org Project #1 (temporary `gh` CLI available for verification). |
+| `#41` | Implement bounded communication-only broker with dummy verification gate | **Completed** | `scripts/communication-broker.mjs`, PR `#42` | None (dummy gate passing). |
+| `#43` | Implement gated one-time live developer comment verification | **Partially Completed (Lease Recovered; One Live Comment Gate Left)** | PR `#44`–`#50`, `docs/security/issue-43-recovery-design.md`, lease recovery completed on host | Owner one-time `npm run setup:broker-comment` (requires `sudo` on AI-BOX). |
+| `#48` | Design durable GitHub agent instruction and completion event routing | **Completed + Implemented** | `scripts/github-event-router.mjs`, `scripts/pm-daemon.mjs`, `scripts/temporal-dispatch.mjs` (`ready_dispatches` WAL dedup) | None. |
+| `#51` | Implement reusable assigned-ticket developer communication interface | **Completed** | `scripts/developer-comm.mjs`, `scripts/developer-comm-cli.mjs`, `scripts/broker-service.mjs`, PR `#52`, PR `#53`, PR `#57` | None (live ticket comments gated cleanly via `--ticket-comm`). |
+| `#54` | Milestone: Local architect-led orchestration and autonomous team coordination | **Active Umbrella (Excluded from Auto-Dispatch)** | PR `#55`, PR `#57`, and current consolidation branch (`feat/54-temporal-board-automation`) | Pending Chief Architect / Owner final acceptance of this consolidated package. |
+| `#56` | Implementation workstream: real local AI execution (part of `#54`) | **Completed / Subordinate (Excluded from Auto-Dispatch)** | Integrated into `scripts/orchestrate-milestone.mjs`, `scripts/pm-coordinator.mjs`, `scripts/temporal-activities.mjs` | Subordinate to `#54`; blocked from independent duplicate dispatch. |

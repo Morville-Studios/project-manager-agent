@@ -1,15 +1,16 @@
 // Unified AI-BOX SDLC Command Center UI + HTTP API (#54, #48, #39, #37, #10).
 // Combines live 8-column Project #1 Kanban board, local AI SDLC execution, Temporal telemetry,
 // reproducible patch previews, and embedded SEC-002 WebAuthn passkey approval on one loopback UI.
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { project1Statuses } from './github-event-router.mjs';
+import { isDispatchableDevelopmentIssue, project1Statuses } from './github-event-router.mjs';
 import { createIsolatedWorkspace, destroyIsolatedWorkspace } from './isolated-workspace.mjs';
 import { deliverApprovedPatch, runBatchCoordinatedQueue, runCoordinatedMilestone } from './pm-coordinator.mjs';
-import { loadOrSyncBoard, moveBoardItem } from './project-board-client.mjs';
+import { loadOrSyncBoardAsync, moveBoardItemAsync } from './project-board-client.mjs';
 import { createSec002AuthServer } from './sec002-auth-server.mjs';
+import { createTemporalSdkWorker, listDispatchRecords, pollAndDispatchReadyQueue } from './temporal-dispatch.mjs';
 import { getWorkflowHistory, listWorkflowRecords, startLocalTemporalDocker, temporalHealth } from './temporal-runtime.mjs';
 
 function renderDashboardHtml(rpId) {
@@ -109,19 +110,21 @@ async function api(path, body) {
 }
 
 async function refreshAll(forceSync = false) {
-  const [board, runs, reqs, creds, tel] = await Promise.all([
-    api('/api/board' + (forceSync ? '?force=1' : '')), api('/api/runs'), api('/api/requests'), api('/api/credentials'), api('/api/telemetry')
+  const [board, runs, reqs, creds, tel, disp] = await Promise.all([
+    api('/api/board' + (forceSync ? '?force=1' : '')), api('/api/runs'), api('/api/requests'), api('/api/credentials'), api('/api/telemetry'), api('/api/dispatches')
   ]);
 
-  document.getElementById('boardMeta').textContent = board.mode + ' — ' + board.githubSyncNote;
+  document.getElementById('boardMeta').textContent = board.mode + ' (' + (board.authSource || 'local') + ') — ' + board.githubSyncNote;
   document.getElementById('telemetry').innerHTML =
     '<span class="pill">Ollama: <strong class="' + (tel.ollamaReachable ? 'ok' : 'err') + '">' + (tel.ollamaReachable ? esc(tel.models[0] || 'UP') : 'DOWN') + '</strong></span>' +
     '<span class="pill">Temporal: <strong class="' + (tel.temporal.reachable ? 'ok' : 'warn') + '">' + (tel.temporal.reachable ? 'LIVE (:7243)' : 'OFFLINE SQLITE') + '</strong></span>' +
+    '<span class="pill">Worker: <strong class="' + (tel.workerActive ? 'ok' : 'warn') + '">' + (tel.workerActive ? 'ACTIVE' : 'STANDBY') + '</strong></span>' +
+    '<span class="pill">Auto-Poll Ready: <strong class="' + (tel.autoPollActive ? 'ok' : 'warn') + '">' + (tel.autoPollActive ? 'ON' : 'OFF') + '</strong></span>' +
     (tel.temporal.reachable ? '<a class="pill" target="_blank" href="http://127.0.0.1:8233">Open Temporal Web UI ↗</a>' : '');
 
   document.getElementById('workflows').innerHTML = (tel.workflows || []).slice(0, 6).map(w =>
     '<div style="margin-bottom:6px"><code>' + esc(w.workflowId) + '</code><br><span style="color:#94a3b8">' + esc(w.status) + '</span></div>'
-  ).join('') || 'No Temporal workflows recorded yet.';
+  ).join('') + ((disp.dispatches || []).length ? '<hr style="border-color:#1e293b"><strong>Dedup Dispatches:</strong>' + disp.dispatches.slice(0, 4).map(d => '<div><code>#' + esc(d.issueNumber) + '</code> ' + esc(d.status) + ' (' + esc(d.workflowId) + ')</div>').join('') : '') || 'No Temporal workflows recorded yet.';
 
   const byCol = Object.fromEntries(board.statuses.map(s => [s, []]));
   for (const item of Object.values(board.items || {})) {
@@ -135,10 +138,11 @@ async function refreshAll(forceSync = false) {
       cards.map(c =>
         '<div class="ticket"><strong>#' + esc(c.issueNumber) + '</strong> ' + esc(c.title) +
         '<small>' + esc(c.priority || 'P1') + ' · ' + esc(c.assignedAgent || 'unassigned') +
+        (c.umbrellaProtected ? ' · <span class="warn">Umbrella (Excluded)</span>' : '') +
         (c.commitSha ? ' · <code>' + esc(c.commitSha.slice(0, 8)) + '</code>' : '') + '</small>' +
         '<div style="display:flex;gap:4px;margin-top:8px;flex-wrap:wrap">' +
-        '<button onclick="triggerIssue(' + Number(c.issueNumber) + ')">Run AI</button>' +
-        (nextSt !== st ? '<button class="secondary" onclick="moveCard(' + Number(c.issueNumber) + ',\\'' + esc(nextSt) + '\\')">→ ' + esc(nextSt) + '</button>' : '') +
+        (!c.umbrellaProtected ? '<button onclick="triggerIssue(' + Number(c.issueNumber) + ')">Run AI</button>' : '') +
+        (nextSt !== st && !(c.umbrellaProtected && nextSt === 'Ready') ? '<button class="secondary" onclick="moveCard(' + Number(c.issueNumber) + ',\\'' + esc(nextSt) + '\\')">→ ' + esc(nextSt) + '</button>' : '') +
         '</div></div>'
       ).join('') + '</div>';
   }).join('');
@@ -256,12 +260,18 @@ export function createPmDashboardServer(opts) {
   chmodSync(stateDir, 0o700);
 
   const dbPath = opts.dbPath ?? join(stateDir, 'sec002-auth.sqlite');
+  const dispatchDbPath = opts.dispatchDbPath ?? join(stateDir, 'temporal-dispatch.sqlite');
   const ollamaUrl = opts.ollamaUrl ?? 'http://127.0.0.1:11434';
   const temporalHttpUrl = opts.temporalHttpUrl ?? 'http://127.0.0.1:7243';
+  const temporalAddress = opts.temporalAddress ?? '127.0.0.1:7233';
+  const allowTemporaryGhCli = opts.allowTemporaryGhCli ?? true;
   const rpId = opts.rpId ?? 'localhost';
   const runs = [];
+  let workerHandle = null;
+  let pollTimer = null;
+  let autoPollActive = false;
 
-  return createSec002AuthServer({
+  const server = createSec002AuthServer({
     dbPath,
     rpId,
     host: opts.host ?? '127.0.0.1',
@@ -275,8 +285,10 @@ export function createPmDashboardServer(opts) {
 
       if (req.method === 'GET' && url.pathname === '/api/board') {
         const force = url.searchParams.get('force') === '1';
-        const board = loadOrSyncBoard(stateDir, {
+        const board = await loadOrSyncBoardAsync(stateDir, {
           repoDir,
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
           skipGitHub: opts.skipGitHub,
           issueFetcher: opts.issueFetcher,
           syncTtlMs: 20_000,
@@ -293,8 +305,38 @@ export function createPmDashboardServer(opts) {
         if (body.assignedAgent !== undefined) patch.assignedAgent = body.assignedAgent;
         if (body.priority !== undefined) patch.priority = body.priority;
         if (body.dependsOn !== undefined) patch.dependsOn = body.dependsOn;
-        const moved = moveBoardItem(stateDir, Number(body.issueNumber), patch, { repoDir, skipGitHub: opts.skipGitHub });
-        sendJson(res, 200, moved);
+        if (body.status === 'Ready') patch.dispatchEpoch = Date.now();
+        try {
+          const moved = await moveBoardItemAsync(stateDir, Number(body.issueNumber), patch, {
+            repoDir,
+            plannerApp: opts.plannerApp,
+            allowTemporaryGhCli,
+            skipGitHub: opts.skipGitHub
+          });
+          sendJson(res, 200, moved);
+        } catch (err) {
+          sendJson(res, 400, { error: err?.message ?? 'Invalid board move.' });
+        }
+        return true;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/dispatches') {
+        sendJson(res, 200, { dispatches: listDispatchRecords(dispatchDbPath) });
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/poller/tick') {
+        const polled = await pollAndDispatchReadyQueue({
+          stateDir,
+          repoDir,
+          dbPath: dispatchDbPath,
+          temporalAddress,
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
+          skipGitHub: opts.skipGitHub,
+          issueFetcher: opts.issueFetcher
+        });
+        sendJson(res, 200, polled);
         return true;
       }
 
@@ -318,7 +360,14 @@ export function createPmDashboardServer(opts) {
             models = (d.models ?? []).map(m => m.name);
           }
         } catch { /* ignore */ }
-        sendJson(res, 200, { ollamaReachable, models, temporal, workflows });
+        sendJson(res, 200, {
+          ollamaReachable,
+          models,
+          temporal,
+          workflows,
+          workerActive: Boolean(workerHandle),
+          autoPollActive
+        });
         return true;
       }
 
@@ -332,6 +381,10 @@ export function createPmDashboardServer(opts) {
         const issueNumber = Number(body.issueNumber);
         if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
           sendJson(res, 400, { error: 'Valid issueNumber is required.' });
+          return true;
+        }
+        if (!isDispatchableDevelopmentIssue(issueNumber) && !opts.allowUmbrellaManual) {
+          sendJson(res, 400, { error: `Issue #${issueNumber} is an umbrella/subordinate milestone and is protected from independent coding dispatch.` });
           return true;
         }
         const entry = {
@@ -360,6 +413,7 @@ export function createPmDashboardServer(opts) {
           temporalHttpUrl,
           model: opts.model,
           targetPrefix: opts.targetPrefix ?? '',
+          allowUmbrellaManual: opts.allowUmbrellaManual,
           testRunner: opts.testRunner
         })).then(result => {
           entry.state = result.status;
@@ -377,11 +431,17 @@ export function createPmDashboardServer(opts) {
       }
 
       if (req.method === 'POST' && url.pathname === '/api/runs/batch') {
-        const board = loadOrSyncBoard(stateDir, { repoDir, skipGitHub: opts.skipGitHub, issueFetcher: opts.issueFetcher });
-        const readyCount = board.reconciled.readyQueue.length;
+        const board = await loadOrSyncBoardAsync(stateDir, {
+          repoDir,
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
+          skipGitHub: opts.skipGitHub,
+          issueFetcher: opts.issueFetcher
+        });
+        const readyCount = board.reconciled.dispatchableReadyQueue.length;
         const batchEntry = {
           runId: `batch-${Date.now().toString(36)}`,
-          issueNumber: readyCount > 0 ? board.reconciled.readyQueue[0].issueNumber : 0,
+          issueNumber: readyCount > 0 ? board.reconciled.dispatchableReadyQueue[0].issueNumber : 0,
           state: 'running',
           startedAt: Date.now(),
           result: null,
@@ -411,32 +471,65 @@ export function createPmDashboardServer(opts) {
           batchEntry.state = 'failed';
           batchEntry.error = err?.message ?? 'Batch run failed';
         });
-        sendJson(res, 202, { accepted: true, runId: batchEntry.runId, readyCount });
+        sendJson(res, 202, {
+          accepted: true,
+          runId: batchEntry.runId,
+          readyCount,
+          skippedUmbrellaIssues: board.reconciled.excludedUmbrellaIssues
+        });
         return true;
       }
 
       if (req.method === 'POST' && url.pathname === '/api/runs/deliver') {
         const body = await readJsonBody(req);
-        const match = [...runs].reverse().find(r => r.result?.sec002Grant?.authId === body.authId);
-        if (!match) {
-          sendJson(res, 404, { error: 'Matching run grant not found.' });
+        let match = [...runs].reverse().find(r => r.result?.sec002Grant?.authId === body.authId);
+        let action = match?.result?.sec002Grant?.action;
+        let patchPath = match?.result?.patchPath;
+        let issueNumber = match?.issueNumber;
+
+        if (!match && existsSync(stateDir)) {
+          for (const f of readdirSync(stateDir)) {
+            if (!/^evidence-issue-\d+\.json$/.test(f)) continue;
+            const ev = JSON.parse(readFileSync(join(stateDir, f), 'utf8'));
+            if (ev?.sec002Grant?.authId === body.authId) {
+              patchPath = ev.patchPath;
+              issueNumber = ev.evidence?.issueNumber;
+              action = {
+                operation: 'submit_coordinated_milestone',
+                issueNumber,
+                milestoneId: ev.evidence?.milestoneId,
+                baseSha: ev.baseSha,
+                commitSha: ev.commitSha,
+                changedFiles: ev.changedFiles,
+                testsPassed: true,
+                tasksVerified: ev.evidence?.tasksVerified
+              };
+              break;
+            }
+          }
+        }
+        if (!action || !patchPath) {
+          sendJson(res, 404, { error: 'Matching run grant or patch artifact not found.' });
           return true;
         }
+
         const ws = createIsolatedWorkspace(repoDir);
         try {
           const delivered = deliverApprovedPatch({
             authDbPath: dbPath,
             authId: body.authId,
-            action: match.result.sec002Grant.action,
-            patchPath: match.result.patchPath,
+            action,
+            patchPath,
             targetRepoDir: ws.workspaceDir,
             stateDir,
-            branchName: `ai-box/issue-${match.issueNumber}`,
+            branchName: `ai-box/issue-${issueNumber}`,
             pushBranch: Boolean(body.pushBranch),
             createPr: Boolean(body.createPr),
             prTitle: body.prTitle
           });
           sendJson(res, 200, delivered);
+        } catch (err) {
+          sendJson(res, 400, { error: err?.message ?? 'Passkey authorization enforcement rejected delivery.' });
         } finally {
           destroyIsolatedWorkspace(ws.parentDir);
         }
@@ -446,6 +539,53 @@ export function createPmDashboardServer(opts) {
       return false;
     }
   });
+
+  const baseListen = server.listen.bind(server);
+  const baseClose = server.close.bind(server);
+  server.listen = async port => {
+    const addr = await baseListen(port);
+    if (opts.startWorker) {
+      workerHandle = await createTemporalSdkWorker({
+        temporalAddress,
+        activityDefaults: {
+          repoDir,
+          stateDir,
+          authDbPath: dbPath,
+          ollamaUrl,
+          temporalHttpUrl,
+          model: opts.model,
+          targetPrefix: opts.targetPrefix ?? '',
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
+          skipGitHub: opts.skipGitHub,
+          testRunner: opts.testRunner
+        }
+      });
+    }
+    if (opts.autoPollMs && opts.autoPollMs > 0) {
+      autoPollActive = true;
+      pollTimer = setInterval(() => {
+        pollAndDispatchReadyQueue({
+          stateDir,
+          repoDir,
+          dbPath: dispatchDbPath,
+          temporalAddress,
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
+          skipGitHub: opts.skipGitHub,
+          issueFetcher: opts.issueFetcher
+        }).catch(() => {});
+      }, opts.autoPollMs);
+    }
+    return addr;
+  };
+  server.close = async () => {
+    autoPollActive = false;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (workerHandle) { await workerHandle.shutdown(); workerHandle = null; }
+    await baseClose();
+  };
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -460,7 +600,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   if (!args.includes('--no-temporal')) {
     try { await startLocalTemporalDocker(); } catch (e) { console.warn('Temporal Docker note:', e.message); }
   }
-  const srv = createPmDashboardServer({ stateDir, rpId });
+  const srv = createPmDashboardServer({
+    stateDir,
+    rpId,
+    startWorker: !args.includes('--no-worker'),
+    autoPollMs: args.includes('--no-auto-poll') ? 0 : Number(flag('--poll-ms', '15000'))
+  });
   const addr = await srv.listen(port);
   console.log(`AI-BOX SDLC Command Center running at http://localhost:${addr.port}`);
 }

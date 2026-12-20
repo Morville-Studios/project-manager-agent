@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.18.0" },
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "setup": "node scripts/setup.ts",
     "start": "node scripts/pm-dashboard.mjs",
@@ -25,8 +27,16 @@
     "temporal:up": "node scripts/temporal-runtime.mjs up",
     "temporal:down": "node scripts/temporal-runtime.mjs down",
     "temporal:status": "node scripts/temporal-runtime.mjs status",
+    "temporal:worker": "node scripts/temporal-dispatch.mjs worker",
+    "temporal:poll": "node scripts/temporal-dispatch.mjs poll-once",
     "setup:broker-state": "bash scripts/broker-deploy.sh --inspect-state",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@temporalio/activity": "^1.28.0",
+    "@temporalio/client": "^1.28.0",
+    "@temporalio/worker": "^1.28.0",
+    "@temporalio/workflow": "^1.28.0"
   }
 }
