@@ -1,5 +1,5 @@
 // Real Temporal SDK worker, client dispatcher, durable Ready-card deduplication, and continuous poller (#54).
-import { Client, Connection, WorkflowIdReusePolicy } from '@temporalio/client';
+import { Client, Connection, WorkflowExecutionAlreadyStartedError, WorkflowIdReusePolicy } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -159,33 +159,48 @@ export async function dispatchIssueViaTemporal({
   const conn = await Connection.connect({ address: temporalAddress });
   try {
     const client = new Client({ connection: conn, namespace });
-    const handle = await client.workflow.start('coordinatedIssueWorkflow', {
-      taskQueue,
-      workflowId: claim.workflowId,
-      workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-      args: [{ issueNumber, stateDir, repoDir, allowUmbrellaManual, ...workflowInput }]
-    });
-    updateDispatchRecord(dbPath, claim.dedupKey, { status: 'dispatched', runId: handle.firstExecutionRunId });
+    let handle;
+    let recovered = false;
+    try {
+      handle = await client.workflow.start('coordinatedIssueWorkflow', {
+        taskQueue,
+        workflowId: claim.workflowId,
+        workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+        args: [{ issueNumber, stateDir, repoDir, allowUmbrellaManual, ...workflowInput }]
+      });
+    } catch (err) {
+      if (err instanceof WorkflowExecutionAlreadyStartedError || err?.name === 'WorkflowExecutionAlreadyStartedError') {
+        handle = client.workflow.getHandle(claim.workflowId);
+        recovered = true;
+      } else {
+        throw err;
+      }
+    }
+    const desc = recovered ? await handle.describe() : null;
+    const runId = recovered ? (desc?.runId ?? null) : handle.firstExecutionRunId;
+    updateDispatchRecord(dbPath, claim.dedupKey, { status: 'dispatched', runId });
 
     if (!waitForResult) {
       return {
         claimed: true,
         dispatched: true,
+        recovered,
         dedupKey: claim.dedupKey,
         workflowId: claim.workflowId,
-        runId: handle.firstExecutionRunId
+        runId
       };
     }
 
     const result = await handle.result();
     const finalStatus = result?.status === 'ready_for_chief_review' ? 'completed' : 'escalated';
-    updateDispatchRecord(dbPath, claim.dedupKey, { status: finalStatus, runId: handle.firstExecutionRunId, result });
+    updateDispatchRecord(dbPath, claim.dedupKey, { status: finalStatus, runId, result });
     return {
       claimed: true,
       dispatched: true,
+      recovered,
       dedupKey: claim.dedupKey,
       workflowId: claim.workflowId,
-      runId: handle.firstExecutionRunId,
+      runId,
       status: finalStatus,
       result
     };
