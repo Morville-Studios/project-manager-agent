@@ -63,25 +63,41 @@ fi
 env -i PATH=/usr/bin:/bin "$node" --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[2]).href)' preflight "$scriptdir/broker-service.mjs" ||
   fail 'Trusted Node runtime cannot import native ESM broker module; no credentials provisioned.'
 printf 'Trusted broker Node runtime: %s (%s)\n' "$node" "$(env -i PATH=/usr/bin:/bin "$node" --version)"
+dest=/opt/project-manager-agent-broker
+if [[ "$mode" == --inspect-state ]]; then
+  sudo -v || fail 'Local privilege authentication failed.'
+  [[ ! -L "$dest" && -d "$dest" ]] || fail 'Deployed broker directory absent; deploy before inspecting state.'
+  trusted_path "$dest" || fail 'Deployed broker directory is not protected.'
+  [[ -f "$dest/broker-service.mjs" && ! -L "$dest/broker-service.mjs" && -f "$dest/communication-broker.mjs" && ! -L "$dest/communication-broker.mjs" ]] ||
+    fail 'Deployed broker modules absent.'
+  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
+  live_state=/var/lib/private/project-manager-agent-broker/comm-state.json
+  if ! sudo -n test -f "$live_state"; then
+    printf '%s\n' 'PASS: Categorical broker state summary: {"exists":false,"claimCount":0,"claimStatuses":{},"issue43GateStatus":null,"issue43RetriesRemaining":null,"auditHistoryCount":0,"hasActiveTokenLease":false,"activeLeaseOperation":null,"hasRevocationEscalation":false}'
+    exit 0
+  fi
+  sudo -n systemd-run --unit=ai-box-broker-state-inspect --wait --pipe --collect \
+    -p DynamicUser=yes -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
+    -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateNetwork=yes \
+    -p "LoadCredential=broker-state:$live_state" \
+    "$node" "$dest/broker-service.mjs" --inspect-state
+  exit 0
+fi
 printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
   'No worker credentials, background service or write token will be created.'
 read -r -p 'Type DEPLOY to approve the root-owned deployment: ' approval
 [[ "$approval" == DEPLOY ]] || fail 'Deployment not approved.'
-if [[ "$mode" != --inspect-state ]]; then
-  read -r -p 'Encryption profile: type TPM2 (preferred) or HOST (standard, weaker offline theft protection): ' profile_choice
-  store=/etc/credstore.encrypted/project-manager-agent
-  case "$profile_choice" in
-    TPM2) profile=host+tpm2; credential="$store/developer-app-tpm2.cred"
-      tpm="$(systemd-analyze has-tpm2 2>/dev/null)" || fail 'TPM2 not available; no downgrade.'
-      [[ "${tpm%%$'\n'*}" == yes ]] || fail 'TPM2 not detected; no downgrade.';;
-    HOST) profile=host; credential="$store/developer-app-host.cred";;
-    *) fail 'Explicit profile required.';;
-  esac
-fi
+read -r -p 'Encryption profile: type TPM2 (preferred) or HOST (standard, weaker offline theft protection): ' profile_choice
+store=/etc/credstore.encrypted/project-manager-agent
+case "$profile_choice" in
+  TPM2) profile=host+tpm2; credential="$store/developer-app-tpm2.cred"
+    tpm="$(systemd-analyze has-tpm2 2>/dev/null)" || fail 'TPM2 not available; no downgrade.'
+    [[ "${tpm%%$'\n'*}" == yes ]] || fail 'TPM2 not detected; no downgrade.';;
+  HOST) profile=host; credential="$store/developer-app-host.cred";;
+  *) fail 'Explicit profile required.';;
+esac
 sudo -v || fail 'Local privilege authentication failed.'
-if [[ "$mode" != --inspect-state ]]; then
-  [[ "$(sudo -n stat -c '%u:%a' /var/lib/systemd/credential.secret)" == '0:400' ]] || fail 'Existing host key absent or unexpected permissions.'
-fi
+[[ "$(sudo -n stat -c '%u:%a' /var/lib/systemd/credential.secret)" == '0:400' ]] || fail 'Existing host key absent or unexpected permissions.'
 dest=/opt/project-manager-agent-broker
 [[ ! -L "$dest" ]] || fail 'Deployment path is a symlink.'
 sudo -n install -d -o root -g root -m 0755 "$dest"
@@ -94,15 +110,6 @@ for stale in credential-broker.ts broker-service.ts; do
   [[ ! -L "$dest/$stale" ]] || fail 'Existing stale deployment file is a symlink.'
   sudo -n rm -f -- "$dest/$stale"
 done
-if [[ "$mode" == --inspect-state ]]; then
-  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
-  sudo -n systemd-run --unit=ai-box-broker-state-inspect --wait --pipe --collect \
-    -p DynamicUser=yes -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
-    -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateNetwork=yes \
-    -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
-    "$node" "$dest/broker-service.mjs" --inspect-state
-  exit 0
-fi
 # Only fixed GitHub API addresses and the Ubuntu resolved DNS stub may be reached.
 # Resolve on the trusted host immediately before startup; a DNS/IP change fails closed.
 mapfile -t addresses < <(getent ahostsv4 api.github.com | awk '{print $1}' | sort -u)

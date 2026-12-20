@@ -548,5 +548,19 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
     });
     assert.ok(!JSON.stringify(summary).includes('f'.repeat(16)));
     assert.equal(readFileSync(stateFile, 'utf8'), rawBefore);
+
+    // Unrecognized status/operation values map to allowlisted 'other', and oversized state fails closed
+    writeFileSync(stateFile, JSON.stringify({
+      claims: { k1: { status: 'unexpected_secret_status' } },
+      auditHistory: [],
+      lastPostedAtByIssue: {},
+      activeTokenLease: { operation: 'unexpected_op' }
+    }), { mode: 0o600 });
+    const allowlisted = inspectBrokerStateSummary(stateFile);
+    assert.deepEqual(allowlisted.claimStatuses, { other: 1 });
+    assert.equal(allowlisted.activeLeaseOperation, 'other');
+
+    writeFileSync(stateFile, 'x'.repeat(262145), { mode: 0o600 });
+    assert.throws(() => inspectBrokerStateSummary(stateFile), /bounded read limit/);
   });
 });

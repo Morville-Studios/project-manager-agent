@@ -36,23 +36,33 @@ function appJwt(pem, now) {
  */
 
 const maxErrorBodyBytes = 4096;
-const maxErrorMessageLength = 160;
-const errorRedactPatterns = [
-  /gh[pousr]_[A-Za-z0-9_.-]{8,}/g,
-  /github_pat_[A-Za-z0-9_]{10,}/g,
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g,
-  /Bearer\s+[A-Za-z0-9._-]{8,}/gi,
-  /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
-];
+const safeErrorAllowlist = new Map([
+  ['Resource not accessible by integration', 'permission_denied (Resource not accessible by integration)'],
+  ['The permissions requested are not granted to this installation.', 'installation_permissions_not_granted (The permissions requested are not granted to this installation.)'],
+  ['Bad credentials', 'authentication_failed (Bad credentials)'],
+  ['Not Found', 'not_found (Not Found)'],
+  ['Validation Failed', 'validation_failed (Validation Failed)']
+]);
 
-function sanitizeErrorMessage(raw) {
-  if (typeof raw !== 'string') return '';
-  let text = raw.replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s+/g, ' ').trim();
-  for (const pattern of errorRedactPatterns) {
-    text = text.replace(pattern, '[REDACTED]');
-  }
-  if (text.length > maxErrorMessageLength) text = text.slice(0, maxErrorMessageLength) + '...';
-  return text;
+function fixedEndpointTemplate(path) {
+  const base = path.split('?')[0];
+  if (base === '/app') return '/app';
+  if (base === '/repos/' + repo + '/installation') return '/repos/.../installation';
+  if (/^\/app\/installations\/\d+\/access_tokens$/.test(base)) return '/app/installations/{installationId}/access_tokens';
+  if (base === '/installation/repositories') return '/installation/repositories';
+  if (base === '/installation/token') return '/installation/token';
+  if (/^\/repos\/Morville-Studios\/project-manager-agent\/issues\/\d+$/.test(base)) return '/repos/.../issues/{issueNumber}';
+  if (/^\/repos\/Morville-Studios\/project-manager-agent\/issues\/\d+\/comments$/.test(base)) return '/repos/.../issues/{issueNumber}/comments';
+  return '/unknown';
+}
+
+function classifyRemoteErrorMessage(raw) {
+  if (typeof raw !== 'string') return 'unrecognized_remote_error';
+  const normalized = raw.replace(/\s+/g, ' ').trim();
+  const exact = safeErrorAllowlist.get(normalized);
+  if (exact) return exact;
+  if (normalized.startsWith('API rate limit exceeded')) return 'rate_limited';
+  return 'unrecognized_remote_error';
 }
 
 async function readBoundedBody(response, limitBytes) {
@@ -79,7 +89,7 @@ export async function githubRequest(method, path, credential, body) {
   // Internal fixed-path API only. No user/model supplied URL or arbitrary proxy.
   if (!/^\/(?:app|repos\/Morville-Studios\/project-manager-agent|installation)(?:\/|$)/.test(path))
     deny('Unexpected broker endpoint.');
-  const safePath = path.split('?')[0];
+  const template = fixedEndpointTemplate(path);
   let response;
   try {
     response = await fetch(endpoint + path, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
@@ -88,18 +98,19 @@ export async function githubRequest(method, path, credential, body) {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   } catch (error) {
     if (error instanceof BrokerError) throw error;
-    deny('GitHub broker request failed (network/timeout) on ' + method + ' ' + safePath + '.');
+    const kind = error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'timeout' : 'network_error';
+    deny('GitHub broker request failed (' + kind + ') on ' + method + ' ' + template + '.');
   }
   if (!response.ok) {
-    let detail = '';
+    let category = 'unrecognized_remote_error';
     try {
       const rawErr = await readBoundedBody(response, maxErrorBodyBytes);
       if (rawErr) {
         const parsed = JSON.parse(rawErr);
-        if (parsed && typeof parsed.message === 'string') detail = sanitizeErrorMessage(parsed.message);
+        category = classifyRemoteErrorMessage(parsed?.message);
       }
     } catch { /* ignore non-JSON or malformed error body */ }
-    deny('GitHub broker request failed with HTTP ' + response.status + ' on ' + method + ' ' + safePath + (detail ? ': ' + detail : '.'));
+    deny('GitHub broker request failed with HTTP ' + response.status + ' on ' + method + ' ' + template + ': ' + category + '.');
   }
   if (method === 'DELETE') {
     if (response.status !== 204) deny('Token revocation did not return the expected status.');

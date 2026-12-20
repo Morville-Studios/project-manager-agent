@@ -255,6 +255,41 @@ export function clearRevocationEscalation(stateFile, attestation) {
   }, confirmedAt);
 }
 
+const maxStateFileBytes = 262144;
+const allowedClaimStatuses = new Set(['claimed', 'posted', 'uncertain', 'retry_authorized', 'retry_exhausted']);
+const allowedLeaseOperations = new Set(['read_discussion', 'post_comment', 'reconcile_comment']);
+
+/**
+ * Summarizes raw state JSON into allowlisted categorical fields only.
+ *
+ * @param {string} rawText
+ */
+export function summarizeBrokerStateText(rawText) {
+  if (typeof rawText !== 'string' || Buffer.byteLength(rawText, 'utf8') > maxStateFileBytes)
+    deny('Broker state file exceeds bounded read limit.');
+  const state = normalizeState(JSON.parse(rawText));
+  const claimStatuses = {};
+  for (const claim of Object.values(state.claims)) {
+    const rawStatus = typeof claim?.status === 'string' ? claim.status : 'unknown';
+    const status = allowedClaimStatuses.has(rawStatus) ? rawStatus : 'other';
+    claimStatuses[status] = (claimStatuses[status] ?? 0) + 1;
+  }
+  const gateClaim = state.claims[liveCommentGateConfig.idempotencyKey];
+  const rawGateStatus = typeof gateClaim?.status === 'string' ? gateClaim.status : null;
+  const rawLeaseOp = typeof state.activeTokenLease?.operation === 'string' ? state.activeTokenLease.operation : null;
+  return {
+    exists: true,
+    claimCount: Object.keys(state.claims).length,
+    claimStatuses,
+    issue43GateStatus: rawGateStatus === null ? null : (allowedClaimStatuses.has(rawGateStatus) ? rawGateStatus : 'other'),
+    issue43RetriesRemaining: Number.isSafeInteger(gateClaim?.retriesRemaining) ? gateClaim.retriesRemaining : null,
+    auditHistoryCount: state.auditHistory.length,
+    hasActiveTokenLease: Boolean(state.activeTokenLease),
+    activeLeaseOperation: rawLeaseOp === null ? null : (allowedLeaseOperations.has(rawLeaseOp) ? rawLeaseOp : 'other'),
+    hasRevocationEscalation: Boolean(state.revocationEscalation?.active)
+  };
+}
+
 /**
  * Read-only categorical summary of persistent broker state.
  * Never mutates state, clears leases, or exposes full state contents or hashes.
@@ -263,10 +298,8 @@ export function clearRevocationEscalation(stateFile, attestation) {
  */
 export function inspectBrokerStateSummary(stateFile) {
   assertProtectedStatePaths(stateFile);
-  let state;
-  try {
-    state = normalizeState(JSON.parse(readFileSync(stateFile, 'utf8')));
-  } catch (error) {
+  let info;
+  try { info = lstatSync(stateFile); } catch (error) {
     if (error?.code === 'ENOENT') {
       return {
         exists: false,
@@ -280,26 +313,15 @@ export function inspectBrokerStateSummary(stateFile) {
         hasRevocationEscalation: false
       };
     }
+    deny('State file metadata could not be inspected.');
+  }
+  if (!info.isFile() || info.size > maxStateFileBytes) deny('Broker state file exceeds bounded read limit.');
+  try {
+    return summarizeBrokerStateText(readFileSync(stateFile, 'utf8'));
+  } catch (error) {
     if (error instanceof BrokerError) throw error;
     deny('Durable idempotency state could not be read.');
   }
-  const claimStatuses = {};
-  for (const claim of Object.values(state.claims)) {
-    const status = typeof claim?.status === 'string' ? claim.status : 'unknown';
-    claimStatuses[status] = (claimStatuses[status] ?? 0) + 1;
-  }
-  const gateClaim = state.claims[liveCommentGateConfig.idempotencyKey];
-  return {
-    exists: true,
-    claimCount: Object.keys(state.claims).length,
-    claimStatuses,
-    issue43GateStatus: typeof gateClaim?.status === 'string' ? gateClaim.status : null,
-    issue43RetriesRemaining: Number.isSafeInteger(gateClaim?.retriesRemaining) ? gateClaim.retriesRemaining : null,
-    auditHistoryCount: state.auditHistory.length,
-    hasActiveTokenLease: Boolean(state.activeTokenLease),
-    activeLeaseOperation: typeof state.activeTokenLease?.operation === 'string' ? state.activeTokenLease.operation : null,
-    hasRevocationEscalation: Boolean(state.revocationEscalation?.active)
-  };
 }
 
 /**

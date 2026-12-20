@@ -81,7 +81,7 @@ test('mintVerifiedToken escalates revocation failure even when token scope valid
   });
   await assert.rejects(() => verifyDeveloperInstallation(key, request, now), /revocation failed/);
 });
-test('githubRequest formats sanitized HTTP 403, HTTP 422, network failures, and redacts secrets', async () => {
+test('githubRequest uses fixed endpoint templates, allowlisted error categories, and drops reflected secrets/Unicode controls', async () => {
   const originalFetch = globalThis.fetch;
   try {
     globalThis.fetch = (async () => new Response(JSON.stringify({
@@ -91,7 +91,7 @@ test('githubRequest formats sanitized HTTP 403, HTTP 422, network failures, and 
     await assert.rejects(
       () => githubRequest('POST', '/repos/Morville-Studios/project-manager-agent/issues/43/comments', 'ghs_SECRET_TOKEN_VALUE', { body: 'hi' }),
       (err: Error) => {
-        assert.match(err.message, /HTTP 403 on POST \/repos\/Morville-Studios\/project-manager-agent\/issues\/43\/comments: Resource not accessible by integration/);
+        assert.equal(err.message, 'GitHub broker request failed with HTTP 403 on POST /repos/.../issues/{issueNumber}/comments: permission_denied (Resource not accessible by integration).');
         assert.ok(!err.message.includes('ghs_SECRET_TOKEN_VALUE'));
         assert.ok(!err.message.includes('documentation_url'));
         return true;
@@ -104,23 +104,22 @@ test('githubRequest formats sanitized HTTP 403, HTTP 422, network failures, and 
     await assert.rejects(
       () => githubRequest('POST', '/app/installations/194305360/access_tokens', 'eyJ_JWT_SECRET_HEADER.payload.sig'),
       (err: Error) => {
-        assert.match(err.message, /HTTP 422 on POST \/app\/installations\/194305360\/access_tokens: The permissions requested are not granted to this installation\./);
+        assert.equal(err.message, 'GitHub broker request failed with HTTP 422 on POST /app/installations/{installationId}/access_tokens: installation_permissions_not_granted (The permissions requested are not granted to this installation.).');
         assert.ok(!err.message.includes('eyJ_JWT_SECRET_HEADER'));
         return true;
       }
     );
 
     globalThis.fetch = (async () => new Response(JSON.stringify({
-      message: 'Bad token ghs_LEAKED_12345678 and Bearer supersecret999 and eyJhbGciOiJSUzI1NiJ9.aaaaaaaaaa.bbbbbbbbbb'
+      message: 'Reflected \u001b[31m\u202e arbitrary_secret_body_999 ghs_LEAKED_12345678 Bearer supersecret999'
     }), { status: 422 })) as typeof fetch;
     await assert.rejects(
       () => githubRequest('GET', '/installation/repositories?per_page=2', 'ghs_SECRET'),
       (err: Error) => {
-        assert.match(err.message, /HTTP 422 on GET \/installation\/repositories:/);
+        assert.equal(err.message, 'GitHub broker request failed with HTTP 422 on GET /installation/repositories: unrecognized_remote_error.');
+        assert.ok(!err.message.includes('arbitrary_secret_body_999'));
         assert.ok(!err.message.includes('ghs_LEAKED_12345678'));
-        assert.ok(!err.message.includes('supersecret999'));
-        assert.ok(!err.message.includes('eyJhbGciOiJSUzI1NiJ9'));
-        assert.match(err.message, /\[REDACTED\]/);
+        assert.ok(!err.message.includes('\u001b'));
         return true;
       }
     );
@@ -129,7 +128,7 @@ test('githubRequest formats sanitized HTTP 403, HTTP 422, network failures, and 
     await assert.rejects(
       () => githubRequest('GET', '/app', 'jwt_secret'),
       (err: Error) => {
-        assert.equal(err.message, 'GitHub broker request failed (network/timeout) on GET /app.');
+        assert.equal(err.message, 'GitHub broker request failed (network_error) on GET /app.');
         assert.ok(!err.message.includes('ghs_SHOULD_NOT_LEAK'));
         return true;
       }
