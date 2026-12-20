@@ -5,6 +5,10 @@
 import { brokerConfig, deny, githubRequest } from './credential-broker.mjs';
 import { postAssignedComment, readAssignedDiscussion } from './communication-broker.mjs';
 
+export const trustedArchitectIdentity = Object.freeze({
+  authorId: 8624038,
+  authorLogin: 'adonisv79'
+});
 const { repoId } = brokerConfig;
 const instructionIdPattern = /^ARCH-[A-Z0-9-]{3,40}$/;
 const commitShaPattern = /^[0-9a-f]{7,40}$/;
@@ -164,11 +168,18 @@ export async function reportDeveloperInstruction(key, trustedPolicy, reportReque
     deny('Requested revision does not match trusted pinnedInstruction.');
 
   const issueNumber = reportRequest.issueNumber;
+  if (reportRequest.verifyBeforeReport) {
+    const ticket = await readDeveloperTicket(key, trustedPolicy, { issueNumber }, request);
+    if (!ticket.trustedInstructionMatch.verified)
+      deny('Authenticated architect instruction comment could not be verified on GitHub.');
+  }
+
   const idempotencyKey = instructionIdempotencyKey(issueNumber, pin.instructionId, pin.revision, formatted.kind);
   const completedKey = instructionIdempotencyKey(issueNumber, pin.instructionId, pin.revision, 'completed');
   const blockedKey = instructionIdempotencyKey(issueNumber, pin.instructionId, pin.revision, 'blocked');
   const stalePrefix = 'r' + repoId + '-i' + issueNumber + '-' + pin.instructionId.toLowerCase() + '-v';
 
+  let wasBlocked = false;
   const lockPrecondition = state => {
     for (const keyName of Object.keys(state.claims)) {
       if (keyName.startsWith(stalePrefix)) {
@@ -184,8 +195,9 @@ export async function reportDeveloperInstruction(key, trustedPolicy, reportReque
       deny('Instruction ' + pin.instructionId + ' v' + pin.revision + ' is already COMPLETED; cannot post ' + formatted.kind + '.');
     }
     const blockedClaim = state.claims[blockedKey];
-    if (blockedClaim && blockedClaim.status === 'posted' && formatted.kind === 'ack') {
-      deny('Instruction ' + pin.instructionId + ' v' + pin.revision + ' is BLOCKED; cannot post ack.');
+    if (blockedClaim && blockedClaim.status === 'posted') {
+      if (formatted.kind === 'ack') deny('Instruction ' + pin.instructionId + ' v' + pin.revision + ' is BLOCKED; cannot post ack.');
+      if (formatted.kind === 'completed') wasBlocked = true;
     }
   };
 
@@ -202,6 +214,6 @@ export async function reportDeveloperInstruction(key, trustedPolicy, reportReque
     instructionId: pin.instructionId,
     revision: pin.revision,
     kind: formatted.kind,
-    transitionFromBlocked: formatted.kind === 'completed' ? true : undefined
+    ...(formatted.kind === 'completed' ? { transitionFromBlocked: wasBlocked } : {})
   };
 }

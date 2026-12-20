@@ -2,12 +2,36 @@
 // Never accesses real private keys, never invokes sudo, and never bypasses the credential broker.
 // Live mode remains disabled until separately approved by the owner.
 import { generateKeyPairSync } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { BrokerError } from './credential-broker.mjs';
-import { readDeveloperTicket, reportDeveloperInstruction } from './developer-comm.mjs';
+import { readDeveloperTicket, reportDeveloperInstruction, trustedArchitectIdentity } from './developer-comm.mjs';
+
+async function readBoundedStdin(maxBytes = 16384) {
+  let total = 0;
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new BrokerError('Input payload too large.');
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function resolveSafeDummyStateDir(rawDir) {
+  const base = resolve(tmpdir());
+  const resolved = resolve(rawDir);
+  if (!resolved.startsWith(base + '/') || resolved === base)
+    throw new BrokerError('Dummy state-dir must be a subdirectory under tmpdir.');
+  mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  const info = lstatSync(resolved);
+  if (!info.isDirectory() || (info.mode & 0o022) !== 0)
+    throw new BrokerError('Dummy state-dir is not a protected directory.');
+  return resolved;
+}
 
 function parseArgs(argv) {
   const opts = { dummy: false, action: '', stateDir: join(tmpdir(), 'pma-devcomm-cli-dummy'), issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Dummy CLI ack.' };
@@ -45,14 +69,12 @@ export async function runDeveloperCommCli(argv, requestOverride) {
     reason: opts.reason
   };
   if (opts.stdin) {
-    const raw = readFileSync(0, 'utf8');
-    if (Buffer.byteLength(raw, 'utf8') > 16384) throw new BrokerError('Input payload too large.');
+    const raw = await readBoundedStdin(16384);
     workerInput = JSON.parse(raw);
   }
 
-  mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
-  chmodSync(opts.stateDir, 0o700);
-  const stateFile = join(opts.stateDir, 'dummy-comm-state.json');
+  const safeDir = resolveSafeDummyStateDir(opts.stateDir);
+  const stateFile = join(safeDir, 'dummy-comm-state.json');
 
   // Trusted service policy is constructed outside workerInput; worker cannot override role/pinnedInstruction/stateFile.
   const trustedPolicy = Object.freeze({
@@ -62,8 +84,8 @@ export async function runDeveloperCommCli(argv, requestOverride) {
     pinnedInstruction: Object.freeze({
       instructionId: 'ARCH-51-01',
       commentId: 201,
-      expectedAuthorId: 123456,
-      expectedAuthorLogin: 'adonisv79',
+      expectedAuthorId: trustedArchitectIdentity.authorId,
+      expectedAuthorLogin: trustedArchitectIdentity.authorLogin,
       revision: 1,
       superseded: false
     }),
@@ -86,7 +108,7 @@ export async function runDeveloperCommCli(argv, requestOverride) {
     if (method === 'GET' && path === '/repos/Morville-Studios/project-manager-agent/issues/51')
       return { number: 51, state: 'open', title: 'Assigned ticket', body: 'Dummy issue body', user: { login: 'adonisv79' } };
     if (method === 'GET' && path === '/repos/Morville-Studios/project-manager-agent/issues/51/comments?per_page=50&page=1')
-      return [{ id: 201, user: { id: 123456, login: 'adonisv79' }, created_at: '2026-12-20T02:29:42Z', body: 'INSTRUCTION | ARCH-51-01' }];
+      return [{ id: 201, user: { id: trustedArchitectIdentity.authorId, login: trustedArchitectIdentity.authorLogin }, created_at: '2026-12-20T02:29:42Z', body: 'INSTRUCTION | ARCH-51-01' }];
     if (method === 'POST' && path === '/repos/Morville-Studios/project-manager-agent/issues/51/comments')
       return { id: 951, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' } };
     if (method === 'DELETE' && path === '/installation/token') return null;

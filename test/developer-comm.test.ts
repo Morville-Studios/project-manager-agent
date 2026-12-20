@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { instructionIdempotencyKey, readDeveloperTicket, reportDeveloperInstruction } from '../scripts/developer-comm.mjs';
+import { instructionIdempotencyKey, readDeveloperTicket, reportDeveloperInstruction, trustedArchitectIdentity } from '../scripts/developer-comm.mjs';
 import { runDeveloperCommCli } from '../scripts/developer-comm-cli.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -39,7 +39,7 @@ function createMockGitHub(overrides: Record<string, unknown> = {}) {
     if (method === 'GET' && path === `/repos/${repo}/issues/51`)
       return { number: 51, state: 'open', title: 'Assigned ticket', body: 'See ARCH-51-01', user: { login: 'adonisv79' } };
     if (method === 'GET' && path === `/repos/${repo}/issues/51/comments?per_page=50&page=1`)
-      return [{ id: 201, user: { id: 123456, login: 'adonisv79' }, created_at: '2026-12-20T02:29:42Z', body: 'INSTRUCTION | ARCH-51-01 | ARCH-51-00' }];
+      return [{ id: 201, user: { id: trustedArchitectIdentity.authorId, login: trustedArchitectIdentity.authorLogin }, created_at: '2026-12-20T02:29:42Z', body: 'INSTRUCTION | ARCH-51-01 | ARCH-51-00' }];
     if (method === 'POST' && path === `/repos/${repo}/issues/51/comments`)
       return { id: 951, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' } };
     if (method === 'DELETE' && path === '/installation/token') return null;
@@ -63,8 +63,8 @@ function policy(stateFile: string, offsetMs = 0, overrides: Record<string, unkno
     pinnedInstruction: {
       instructionId: 'ARCH-51-01',
       commentId: 201,
-      expectedAuthorId: 123456,
-      expectedAuthorLogin: 'adonisv79',
+      expectedAuthorId: trustedArchitectIdentity.authorId,
+      expectedAuthorLogin: trustedArchitectIdentity.authorLogin,
       revision: 1,
       superseded: false,
       ...overrides
@@ -82,7 +82,7 @@ test('readDeveloperTicket verifies authenticated architect comment and frames ar
     assert.equal(res.untrustedData, true);
     assert.deepEqual(res.untrustedMentions, ['ARCH-51-01', 'ARCH-51-00']);
     assert.equal(res.trustedInstructionMatch.verified, true);
-    assert.equal(res.trustedInstructionMatch.authorId, 123456);
+    assert.equal(res.trustedInstructionMatch.authorId, trustedArchitectIdentity.authorId);
 
     // Spoofed author ID on comment 201 must fail trustedInstructionMatch
     const spoofed = createMockGitHub({
@@ -171,8 +171,9 @@ test('locked lifecycle fails closed on malformed state and serializes concurrent
   });
 });
 
-test('developer-comm-cli provides authenticated dummy interface and rejects non-dummy mode', async () => {
+test('developer-comm-cli provides authenticated dummy interface, rejects non-dummy mode and unsafe state-dir', async () => {
   await assert.rejects(() => runDeveloperCommCli(['--action', 'read']), /Only --dummy mode/);
+  await assert.rejects(() => runDeveloperCommCli(['--dummy', '--action', 'read', '--state-dir', '/etc/unsafe']), /under tmpdir/);
 
   await withTempState(async (_stateFile, dir) => {
     const readRes = await runDeveloperCommCli(['--dummy', '--action', 'read', '--state-dir', dir]);
@@ -183,5 +184,25 @@ test('developer-comm-cli provides authenticated dummy interface and rejects non-
     assert.equal(ackRes.kind, 'ack');
     assert.equal(ackRes.tokenRevoked, true);
     assert.ok(!JSON.stringify(ackRes).includes('ghs_'));
+  });
+});
+
+test('reportDeveloperInstruction sets transitionFromBlocked=false on direct completion and enforces verifyBeforeReport', async () => {
+  await withTempState(async stateFile => {
+    const { request } = createMockGitHub();
+    const direct = await reportDeveloperInstruction(key, policy(stateFile), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed',
+      verifyBeforeReport: true, commit: '1234567', pr: '#52', tests: '35 passed'
+    }, request);
+    assert.equal(direct.transitionFromBlocked, false);
+  });
+
+  await withTempState(async stateFile => {
+    const unverified = createMockGitHub({
+      [`GET /repos/${repo}/issues/51/comments?per_page=50&page=1`]: []
+    });
+    await assert.rejects(() => reportDeveloperInstruction(key, policy(stateFile), {
+      issueNumber: 51, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', verifyBeforeReport: true
+    }, unverified.request), /could not be verified/);
   });
 });

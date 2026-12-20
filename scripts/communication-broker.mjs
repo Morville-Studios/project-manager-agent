@@ -128,7 +128,9 @@ function emptyState() {
 }
 
 function normalizeState(parsed) {
-  if (!parsed || typeof parsed !== 'object' || !parsed.claims || !parsed.lastPostedAtByIssue)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      !parsed.claims || typeof parsed.claims !== 'object' || Array.isArray(parsed.claims) ||
+      !parsed.lastPostedAtByIssue || typeof parsed.lastPostedAtByIssue !== 'object' || Array.isArray(parsed.lastPostedAtByIssue))
     deny('Durable idempotency state is malformed.');
   return {
     claims: parsed.claims,
