@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { probeDenied } from '../scripts/broker-service.mjs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { probeDenied, runDummyCommGate } from '../scripts/broker-service.mjs';
 
 test('network probe fails when forbidden loopback is actually reachable', async () => {
   const server = createServer(socket => socket.end());
@@ -23,4 +25,15 @@ test('broker-deploy.sh uses valid systemd-run --setenv syntax instead of SetEnvi
   const script = readFileSync(new URL('../scripts/broker-deploy.sh', import.meta.url), 'utf8');
   assert.ok(!script.includes('SetEnvironment='));
   assert.ok(script.includes('--setenv="OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms"'));
+});
+test('runDummyCommGate passes two consecutive invocations (initial run + restart/replay after completion)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pma-dummy-restart-'));
+  chmodSync(dir, 0o700);
+  const stateFile = join(dir, 'comm-state.json');
+  try {
+    await runDummyCommGate(stateFile);
+    await runDummyCommGate(stateFile);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

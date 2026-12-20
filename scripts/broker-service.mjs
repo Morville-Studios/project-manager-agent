@@ -79,7 +79,7 @@ export function probeDenied(port) {
   });
 }
 
-async function runDummyCommGate(stateFile) {
+export async function runDummyCommGate(stateFile) {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
   const now = Date.now();
@@ -165,12 +165,22 @@ async function runDummyCommGate(stateFile) {
   }, mockReq);
   if (!replay.replayed || replay.commentId !== 9001) throw new Error('Idempotent replay check failed.');
 
-  // 6. Positive: reusable instruction ack + completed + negative post-completion/superseded checks.
-  const ackRes = await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 40_000 }, {
-    issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Dummy ack.'
-  }, mockReq);
-  if (ackRes.commentId !== 9001 || ackRes.replayed !== priorPosted || !ackRes.tokenRevoked)
-    throw new Error('Instruction ack dummy gate failed.');
+  // 6. Positive: reusable instruction ack + completed (or restart replay + post-completion guard).
+  if (!priorPosted) {
+    const ackRes = await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 40_000 }, {
+      issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Dummy ack.'
+    }, mockReq);
+    if (ackRes.commentId !== 9001 || ackRes.replayed !== false || !ackRes.tokenRevoked)
+      throw new Error('Instruction ack dummy gate failed.');
+  } else {
+    let blockedAck = false;
+    try {
+      await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 40_000 }, {
+        issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'ack', summary: 'Dummy ack.'
+      }, mockReq);
+    } catch (e) { blockedAck = e instanceof BrokerError; }
+    if (!blockedAck) throw new Error('Restart post-completion ack was not rejected.');
+  }
 
   const compRes = await reportDeveloperInstruction(pem, { ...trustedPolicy, now: now + 80_000 }, {
     issueNumber: 41, instructionId: 'ARCH-51-01', revision: 1, kind: 'completed',
