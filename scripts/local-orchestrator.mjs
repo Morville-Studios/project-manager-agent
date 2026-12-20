@@ -21,7 +21,7 @@ function sanitizeDetail(text) {
   if (typeof text !== 'string') return '';
   let out = text.replace(/[\x00-\x1F\x7F]+/g, ' ').trim();
   for (const pattern of redactPatterns) out = out.replace(pattern, '[REDACTED]');
-  return out.length > 300 ? out.slice(0, 300) + '...' : out;
+  return out.length > 800 ? out.slice(0, 800) + '...' : out;
 }
 
 function assertProtectedStatePaths(stateFile) {
@@ -203,7 +203,13 @@ export function claimNextTask(stateFile, opts) {
     state.milestone.updatedAt = now;
 
     appendEvent(state, 'task_claimed', 'local_architect', 'Claimed attempt ' + task.attemptCount + '/' + task.maxAttempts, nextId, now);
-    const receipt = { claimed: true, taskId: nextId, leaseToken: task.leaseToken, attemptCount: task.attemptCount };
+    const receipt = {
+      claimed: true,
+      taskId: nextId,
+      leaseToken: task.leaseToken,
+      attemptCount: task.attemptCount,
+      previousFeedback: task.lastReviewFeedback ?? null
+    };
     state.processedEventKeys[opts.eventKey] = receipt;
     save(state);
     return receipt;
@@ -285,6 +291,7 @@ export function submitReviewVerdict(stateFile, opts) {
     }
 
     if (opts.verdict === 'FAIL') {
+      task.lastReviewFeedback = sanitizeDetail(`${opts.actorRole}: ${opts.findings ?? ''}`);
       if (opts.securityEscalation || task.attemptCount >= task.maxAttempts) {
         task.status = 'escalated';
         state.milestone.status = 'escalated';
@@ -427,7 +434,11 @@ export async function runLocalMilestoneCoordination(stateFile, spec, handlers, r
     });
     if (!claim.claimed) break;
 
-    const devResult = await handlers.developer({ taskId: claim.taskId, attemptCount: claim.attemptCount });
+    const devResult = await handlers.developer({
+      taskId: claim.taskId,
+      attemptCount: claim.attemptCount,
+      previousFeedback: claim.previousFeedback ?? null
+    });
     completeTaskImplementation(stateFile, {
       actorRole: 'developer',
       taskId: claim.taskId,

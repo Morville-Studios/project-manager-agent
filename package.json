@@ -6,6 +6,7 @@
   "engines": { "node": ">=22.18.0" },
   "scripts": {
     "setup": "node scripts/setup.ts",
+    "start": "node scripts/pm-dashboard.mjs",
     "setup:check": "node scripts/setup.ts --check",
     "setup:diagnose": "node scripts/setup.ts --diagnose",
     "setup:pilot": "node scripts/setup.ts --pilot",
@@ -18,6 +19,12 @@
     "setup:broker-ticket": "bash scripts/broker-deploy.sh --ticket-comm",
     "orchestrate:demo": "node scripts/orchestrator-demo.mjs",
     "orchestrate:run": "node scripts/orchestrate-milestone.mjs",
+    "auth:server": "node scripts/sec002-auth-server.mjs",
+    "coordinator:run": "node scripts/pm-coordinator.mjs",
+    "coordinator:daemon": "node scripts/pm-daemon.mjs",
+    "temporal:up": "node scripts/temporal-runtime.mjs up",
+    "temporal:down": "node scripts/temporal-runtime.mjs down",
+    "temporal:status": "node scripts/temporal-runtime.mjs status",
     "setup:broker-state": "bash scripts/broker-deploy.sh --inspect-state",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"

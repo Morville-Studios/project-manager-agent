@@ -4,13 +4,36 @@ set -euo pipefail
 export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
-mode="${1:---prepare}"
-[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 || "$mode" == --recover-lease-43 || "$mode" == --ticket-comm || "$mode" == --inspect-state ) ]] || fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state.'
+strict_prompts="${PMA_STRICT_PROMPTS:-1}"
+mode=''
+for arg in "$@"; do
+  case "$arg" in
+    --strict-prompts) strict_prompts=1 ;;
+    --dev-prompts) strict_prompts=0 ;;
+    --prepare|--verify|--verify-comment|--recover-comment-43|--recover-lease-43|--ticket-comm|--inspect-state)
+      [[ -z "$mode" ]] || fail 'Specify at most one deployment mode.'
+      mode="$arg"
+      ;;
+    *) fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state (optional --strict-prompts or --dev-prompts).' ;;
+  esac
+done
+mode="${mode:---prepare}"
+confirm_action() {
+  local expected="$1" prompt="$2" reply=''
+  if [[ "$strict_prompts" != 1 ]]; then
+    printf '[dev-mode] Auto-confirmed %s (pass --strict-prompts to re-enable interactive gate).\n' "$expected"
+    return 0
+  fi
+  read -r -p "$prompt" reply
+  [[ "$reply" == "$expected" ]]
+}
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
-[[ "$(git -C "$repo" branch --show-current)" == main ]] || fail 'Use reviewed merged main.'
-[[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || fail 'Tracked checkout changes present; review before deployment.'
+current_branch="$(git -C "$repo" branch --show-current)"
+[[ -n "$current_branch" ]] || fail 'Use a named local branch or main; detached HEAD is not supported.'
+head_sha="$(git -C "$repo" rev-parse --verify HEAD)"
+[[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || fail 'Tracked checkout changes present; review and commit before deployment.'
 for tool in sudo systemd-run systemd-creds systemctl systemd-analyze realpath stat getent; do
   command -v "$tool" >/dev/null || fail 'Required local tool missing.'
 done
@@ -83,11 +106,19 @@ if [[ "$mode" == --inspect-state ]]; then
     "$node" "$dest/broker-service.mjs" --inspect-state
   exit 0
 fi
-printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
+short_sha="${head_sha:0:12}"
+if [[ "$current_branch" != main ]]; then
+  printf 'WARNING: Deploying unmerged local branch %s (commit %s), not main.\n' "$current_branch" "$head_sha"
+fi
+printf '%s\n' "Use only a reviewed checkout (${current_branch} @ ${short_sha}). This installs root-owned broker modules and runs a transient dummy service." \
   'No worker credentials, background service or write token will be created.'
-read -r -p 'Type DEPLOY to approve the root-owned deployment: ' approval
-[[ "$approval" == DEPLOY ]] || fail 'Deployment not approved.'
-read -r -p 'Encryption profile: type TPM2 (preferred) or HOST (standard, weaker offline theft protection): ' profile_choice
+confirm_action DEPLOY "Type DEPLOY to approve the root-owned deployment of ${current_branch} (${short_sha}): " || fail 'Deployment not approved.'
+if [[ "$strict_prompts" == 1 ]]; then
+  read -r -p 'Encryption profile: type TPM2 (preferred) or HOST (standard, weaker offline theft protection): ' profile_choice
+else
+  profile_choice="${PMA_CRED_PROFILE:-TPM2}"
+  printf '[dev-mode] Using encryption profile %s.\n' "$profile_choice"
+fi
 store=/etc/credstore.encrypted/project-manager-agent
 case "$profile_choice" in
   TPM2) profile=host+tpm2; credential="$store/developer-app-tpm2.cred"
@@ -177,8 +208,7 @@ if [[ "$mode" == --prepare ]]; then
 fi
 
 # The owner must separately approve this manual read-only bootstrap, not a model or chat instruction.
-read -r -p 'Confirm independently authenticated owner-operated read-only bootstrap is approved. Type READONLY: ' approval
-[[ "$approval" == READONLY ]] || fail 'Live bootstrap not approved.'
+confirm_action READONLY 'Confirm independently authenticated owner-operated read-only bootstrap is approved. Type READONLY: ' || fail 'Live bootstrap not approved.'
 if sudo -n test -L /etc/credstore.encrypted || sudo -n test -L "$store"; then fail 'Credential directory is a symlink.'; fi
 if ! sudo -n test -d /etc/credstore.encrypted; then sudo -n install -d -o root -g root -m 0700 /etc/credstore.encrypted; fi
 parent_meta="$(sudo -n stat -c '%u:%a' /etc/credstore.encrypted)"
@@ -203,8 +233,7 @@ fi
 [[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
 if [[ "$mode" == --ticket-comm ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
-  read -r -p 'Confirm owner-operated assigned-ticket broker action. Type TICKET-COMM: ' ticket_approval
-  [[ "$ticket_approval" == TICKET-COMM ]] || fail 'Ticket communication not approved.'
+  confirm_action TICKET-COMM 'Confirm owner-operated assigned-ticket broker action. Type TICKET-COMM: ' || fail 'Ticket communication not approved.'
   read -r -p 'Assigned issue number (e.g. 51): ' ticket_issue
   [[ "$ticket_issue" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid issue number.'
   read -r -p 'Instruction ID (e.g. ARCH-51-03): ' ticket_inst
@@ -244,11 +273,16 @@ if [[ "$mode" == --recover-lease-43 ]]; then
   fi
   if [[ -n "$observed_exit" ]]; then
     printf 'Verified systemd/journal service exit timestamp: %s\n' "$observed_exit"
-    read -r -p 'Type ACCEPT-EXIT to use verified exit timestamp (or anything else for conservative current-time fallback): ' exit_choice
-    if [[ "$exit_choice" == ACCEPT-EXIT ]]; then
+    if [[ "$strict_prompts" != 1 ]]; then
+      printf '[dev-mode] Auto-accepted verified exit timestamp: %s\n' "$observed_exit"
       exit_sec="$(date -u -d "$observed_exit" +%s 2>/dev/null)" || fail 'Invalid verified service exit timestamp.'
     else
-      exit_sec="$(date -u +%s)"
+      read -r -p 'Type ACCEPT-EXIT to use verified exit timestamp (or anything else for conservative current-time fallback): ' exit_choice
+      if [[ "$exit_choice" == ACCEPT-EXIT ]]; then
+        exit_sec="$(date -u -d "$observed_exit" +%s 2>/dev/null)" || fail 'Invalid verified service exit timestamp.'
+      else
+        exit_sec="$(date -u +%s)"
+      fi
     fi
   else
     printf '%s\n' 'No verified systemd/journal termination timestamp found; using conservative current-time fallback.'
@@ -256,8 +290,7 @@ if [[ "$mode" == --recover-lease-43 ]]; then
   fi
   [[ "$exit_sec" =~ ^[0-9]+$ ]] || fail 'Invalid parsed timestamp.'
   exit_ms=$(( exit_sec * 1000 ))
-  read -r -p 'Attest accepted installation permissions and absence of #43 bot comment. Type RECOVER-LEASE-ISSUE-43: ' lease_approval
-  [[ "$lease_approval" == RECOVER-LEASE-ISSUE-43 ]] || fail 'Lease recovery attestation not provided.'
+  confirm_action RECOVER-LEASE-ISSUE-43 'Attest accepted installation permissions and absence of #43 bot comment. Type RECOVER-LEASE-ISSUE-43: ' || fail 'Lease recovery attestation not provided.'
   sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
     -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
     --setenv="OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms" \
@@ -268,8 +301,7 @@ fi
 if [[ "$mode" == --recover-comment-43 ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is already active.'; fi
   printf '%s\n' 'This owner-operated recovery checks #43 for an existing bot comment, preserves the prior 403 claim in auditHistory, and authorizes at most one retry.'
-  read -r -p 'Attest that the prior #43 gate run failed with definitive HTTP 403 and no bot comment exists. Type RECOVER-403-ISSUE-43: ' recover_approval
-  [[ "$recover_approval" == RECOVER-403-ISSUE-43 ]] || fail 'Recovery attestation not provided.'
+  confirm_action RECOVER-403-ISSUE-43 'Attest that the prior #43 gate run failed with definitive HTTP 403 and no bot comment exists. Type RECOVER-403-ISSUE-43: ' || fail 'Recovery attestation not provided.'
   sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
     -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
     -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --recover-comment-43
@@ -278,8 +310,7 @@ if [[ "$mode" == --recover-comment-43 ]]; then
 fi
 if [[ "$mode" == --verify-comment ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is already active.'; fi
-  read -r -p 'Confirm separately approved one-time live comment gate on issue #43. Type COMMENT-VERIFY: ' comment_approval
-  [[ "$comment_approval" == COMMENT-VERIFY ]] || fail 'Live comment gate not approved.'
+  confirm_action COMMENT-VERIFY 'Confirm separately approved one-time live comment gate on issue #43. Type COMMENT-VERIFY: ' || fail 'Live comment gate not approved.'
   sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
     -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
     -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --verify-comment

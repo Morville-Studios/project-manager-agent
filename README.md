@@ -97,3 +97,17 @@ Each stage is a proposal to be decomposed into reviewed issues and agreed sprint
 - [GitHub passkeys](https://docs.github.com/en/authentication/authenticating-with-a-passkey/about-passkeys)
 - [Self-hosted Temporal](https://docs.temporal.io/self-hosted-guide)
 - [Ollama](https://github.com/ollama/ollama)
+
+## Running the AI-BOX SDLC Command Center (`#54`)
+
+- Start Temporal Server (`127.0.0.1:7233` gRPC, `7243` HTTP, `8233` UI) + Command Center UI (`http://localhost:8787`):
+  - `npm start`
+- Run a single coordinated SDLC issue end-to-end (`local_architect` -> `developer` -> isolated `npm test` -> `qa` -> `security` -> `.patch` -> Temporal -> `SEC-002` grant):
+  - `npm run coordinator:run -- --issue 56`
+- Run continuous DAG polling daemon (`--once` or interval loop):
+  - `npm run coordinator:daemon -- --once`
+- Standalone `SEC-002` WebAuthn approval UI & Temporal Docker controls:
+  - `npm run auth:server`
+  - `npm run temporal:up` / `npm run temporal:status` / `npm run temporal:down`
+- Optional GitHub Project #1 live GraphQL sync (beyond open-issue fallback):
+  - `gh auth refresh -s project`

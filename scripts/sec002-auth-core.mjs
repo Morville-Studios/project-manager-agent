@@ -176,7 +176,8 @@ export function approveAuthorization(dbPath, { authId, credentialId, clientDataC
     }
 
     const pubKey = createPublicKey(cred.public_key_spki);
-    const sigOk = verify(null, Buffer.from(signedData), pubKey, Buffer.from(signatureBase64Url, 'base64url'));
+    const sigAlg = pubKey.asymmetricKeyType === 'ec' ? 'sha256' : null;
+    const sigOk = verify(sigAlg, Buffer.from(signedData), pubKey, Buffer.from(signatureBase64Url, 'base64url'));
     if (!sigOk) deny('Invalid WebAuthn assertion signature.');
 
     db.prepare(`UPDATE owner_credentials SET sign_count = ? WHERE credential_id = ?`).run(signCount, credentialId);
@@ -225,5 +226,67 @@ export function consumeAuthorization(dbPath, { authId, action, callerId, now = D
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch { /* ignore */ }
     throw error;
+  } finally { db.close(); }
+}
+
+export function listCredentials(dbPath) {
+  const db = openAuthDb(dbPath);
+  try {
+    return db.prepare(`
+      SELECT credential_id AS credentialId, sign_count AS signCount, backup_eligible AS backupEligible, status, enrolled_at AS enrolledAt, revoked_at AS revokedAt
+      FROM owner_credentials ORDER BY enrolled_at DESC
+    `).all().map(r => ({ ...r, backupEligible: Boolean(r.backupEligible) }));
+  } finally { db.close(); }
+}
+
+export function listAuthorizations(dbPath, { status } = {}) {
+  const db = openAuthDb(dbPath);
+  try {
+    const rows = status
+      ? db.prepare(`SELECT auth_id, action_hash, scope_json, expected_challenge, status, credential_id, user_verified, expires_at, created_at, approved_at, consumed_at, consumed_by FROM authorizations WHERE status = ? ORDER BY created_at DESC`).all(status)
+      : db.prepare(`SELECT auth_id, action_hash, scope_json, expected_challenge, status, credential_id, user_verified, expires_at, created_at, approved_at, consumed_at, consumed_by FROM authorizations ORDER BY created_at DESC`).all();
+    return rows.map(r => ({
+      authId: r.auth_id,
+      actionHash: r.action_hash,
+      scope: JSON.parse(r.scope_json),
+      challenge: r.expected_challenge,
+      status: r.status,
+      credentialId: r.credential_id,
+      userVerified: Boolean(r.user_verified),
+      expiresAt: r.expires_at,
+      createdAt: r.created_at,
+      approvedAt: r.approved_at,
+      consumedAt: r.consumed_at,
+      consumedBy: r.consumed_by
+    }));
+  } finally { db.close(); }
+}
+
+export function getAuthorization(dbPath, authId) {
+  const db = openAuthDb(dbPath);
+  try {
+    const r = db.prepare(`SELECT auth_id, action_hash, scope_json, expected_challenge, status, credential_id, user_verified, expires_at, created_at, approved_at, consumed_at, consumed_by FROM authorizations WHERE auth_id = ?`).get(authId);
+    if (!r) return null;
+    return {
+      authId: r.auth_id,
+      actionHash: r.action_hash,
+      scope: JSON.parse(r.scope_json),
+      challenge: r.expected_challenge,
+      status: r.status,
+      credentialId: r.credential_id,
+      userVerified: Boolean(r.user_verified),
+      expiresAt: r.expires_at,
+      createdAt: r.created_at,
+      approvedAt: r.approved_at,
+      consumedAt: r.consumed_at,
+      consumedBy: r.consumed_by
+    };
+  } finally { db.close(); }
+}
+
+export function listAuditEvents(dbPath, limit = 50) {
+  const db = openAuthDb(dbPath);
+  try {
+    return db.prepare(`SELECT seq, at, event_type AS eventType, auth_id AS authId, credential_id AS credentialId, detail FROM audit_log ORDER BY seq DESC LIMIT ?`).all(limit);
   } finally { db.close(); }
 }
