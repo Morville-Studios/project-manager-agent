@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
-import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion, recoverGate43AfterHttp403 } from './communication-broker.mjs';
+import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion, recoverGate43AfterHttp403, summarizeBrokerStateText } from './communication-broker.mjs';
 
 function assertCleanEnvironment() {
   for (const name of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
@@ -162,11 +162,22 @@ async function runDummyCommGate(stateFile) {
 async function main() {
   const [mode, port, ...extra] = process.argv.slice(2);
   if (extra.length ||
-      (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' && mode !== '--verify-comment' && mode !== '--recover-comment-43') ||
+      (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' && mode !== '--verify-comment' && mode !== '--recover-comment-43' && mode !== '--inspect-state') ||
       (mode !== '--self-test' && port !== undefined))
     throw new Error('Invalid service mode.');
   checkIdentity();
   assertCleanEnvironment();
+  if (mode === '--inspect-state') {
+    const dir = process.env.CREDENTIALS_DIRECTORY;
+    if (!dir?.startsWith('/run/credentials/') || !lstatSync(dir).isDirectory())
+      throw new Error('Read-only state credential required.');
+    const statePath = join(dir, 'broker-state');
+    const info = lstatSync(statePath);
+    if (!info.isFile() || info.size > 262144) throw new Error('Invalid state credential size.');
+    const summary = summarizeBrokerStateText(readFileSync(statePath, 'utf8'));
+    console.log('PASS: Categorical broker state summary: ' + JSON.stringify(summary));
+    return;
+  }
   const key = readCredential();
   try {
     if (mode === '--self-test') {

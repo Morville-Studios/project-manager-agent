@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   clearRevocationEscalation,
+  inspectBrokerStateSummary,
   liveCommentGateConfig,
   postAssignedComment,
   readAssignedDiscussion,
@@ -505,5 +506,61 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
       ownerConfirmed: true, reason: 'token_expired_65m', confirmedAt: now + 126 * 60 * 1000
     });
     await assert.rejects(() => postAssignedComment(key, { ...policy, now: now + 127 * 60 * 1000 }, liveCommentGateConfig, createMockGitHub().request), /retry_exhausted/);
+  });
+
+  await withTempState(async stateFile => {
+    assert.deepEqual(inspectBrokerStateSummary(stateFile), {
+      exists: false,
+      claimCount: 0,
+      claimStatuses: {},
+      issue43GateStatus: null,
+      issue43RetriesRemaining: null,
+      auditHistoryCount: 0,
+      hasActiveTokenLease: false,
+      activeLeaseOperation: null,
+      hasRevocationEscalation: false
+    });
+
+    const rawBefore = JSON.stringify({
+      claims: {
+        [liveCommentGateConfig.idempotencyKey]: {
+          status: 'retry_exhausted', issueNumber: 43, role: 'developer',
+          payloadHash: 'f'.repeat(64), retriesRemaining: 0, createdAt: now, updatedAt: now
+        }
+      },
+      auditHistory: [{ type: 'rejected_403_attempt' }],
+      lastPostedAtByIssue: {},
+      activeTokenLease: { operation: 'post_comment', issueNumber: 43, startedAt: now },
+      revocationEscalation: null
+    });
+    writeFileSync(stateFile, rawBefore, { mode: 0o600 });
+    const summary = inspectBrokerStateSummary(stateFile);
+    assert.deepEqual(summary, {
+      exists: true,
+      claimCount: 1,
+      claimStatuses: { retry_exhausted: 1 },
+      issue43GateStatus: 'retry_exhausted',
+      issue43RetriesRemaining: 0,
+      auditHistoryCount: 1,
+      hasActiveTokenLease: true,
+      activeLeaseOperation: 'post_comment',
+      hasRevocationEscalation: false
+    });
+    assert.ok(!JSON.stringify(summary).includes('f'.repeat(16)));
+    assert.equal(readFileSync(stateFile, 'utf8'), rawBefore);
+
+    // Unrecognized status/operation values map to allowlisted 'other', and oversized state fails closed
+    writeFileSync(stateFile, JSON.stringify({
+      claims: { k1: { status: 'unexpected_secret_status' } },
+      auditHistory: [],
+      lastPostedAtByIssue: {},
+      activeTokenLease: { operation: 'unexpected_op' }
+    }), { mode: 0o600 });
+    const allowlisted = inspectBrokerStateSummary(stateFile);
+    assert.deepEqual(allowlisted.claimStatuses, { other: 1 });
+    assert.equal(allowlisted.activeLeaseOperation, 'other');
+
+    writeFileSync(stateFile, 'x'.repeat(262145), { mode: 0o600 });
+    assert.throws(() => inspectBrokerStateSummary(stateFile), /bounded read limit/);
   });
 });

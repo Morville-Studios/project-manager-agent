@@ -5,7 +5,7 @@ export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
 mode="${1:---prepare}"
-[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 ) ]] || fail 'Expected --prepare, --verify, --verify-comment, or --recover-comment-43.'
+[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 || "$mode" == --inspect-state ) ]] || fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, or --inspect-state.'
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
@@ -63,6 +63,26 @@ fi
 env -i PATH=/usr/bin:/bin "$node" --input-type=module -e 'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[2]).href)' preflight "$scriptdir/broker-service.mjs" ||
   fail 'Trusted Node runtime cannot import native ESM broker module; no credentials provisioned.'
 printf 'Trusted broker Node runtime: %s (%s)\n' "$node" "$(env -i PATH=/usr/bin:/bin "$node" --version)"
+dest=/opt/project-manager-agent-broker
+if [[ "$mode" == --inspect-state ]]; then
+  sudo -v || fail 'Local privilege authentication failed.'
+  [[ ! -L "$dest" && -d "$dest" ]] || fail 'Deployed broker directory absent; deploy before inspecting state.'
+  trusted_path "$dest" || fail 'Deployed broker directory is not protected.'
+  [[ -f "$dest/broker-service.mjs" && ! -L "$dest/broker-service.mjs" && -f "$dest/communication-broker.mjs" && ! -L "$dest/communication-broker.mjs" ]] ||
+    fail 'Deployed broker modules absent.'
+  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
+  live_state=/var/lib/private/project-manager-agent-broker/comm-state.json
+  if ! sudo -n test -f "$live_state"; then
+    printf '%s\n' 'PASS: Categorical broker state summary: {"exists":false,"claimCount":0,"claimStatuses":{},"issue43GateStatus":null,"issue43RetriesRemaining":null,"auditHistoryCount":0,"hasActiveTokenLease":false,"activeLeaseOperation":null,"hasRevocationEscalation":false}'
+    exit 0
+  fi
+  sudo -n systemd-run --unit=ai-box-broker-state-inspect --wait --pipe --collect \
+    -p DynamicUser=yes -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
+    -p PrivateTmp=yes -p PrivateDevices=yes -p PrivateNetwork=yes \
+    -p "LoadCredential=broker-state:$live_state" \
+    "$node" "$dest/broker-service.mjs" --inspect-state
+  exit 0
+fi
 printf '%s\n' 'Use only a reviewed checkout. This installs two root-owned broker modules and runs a transient dummy service.' \
   'No worker credentials, background service or write token will be created.'
 read -r -p 'Type DEPLOY to approve the root-owned deployment: ' approval
