@@ -184,7 +184,7 @@ export async function runCoordinatedMilestone(opts) {
       title: String(t.title || 'Task ' + (idx + 1)).slice(0, 120),
       targetFile: String(t.targetFile || ''),
       instruction: String(t.instruction || '').slice(0, 1200),
-      maxAttempts: 2
+      maxAttempts: 3
     }));
     if (tasks.length === 0) fail('local_architect produced zero tasks.');
     spec = {
@@ -212,7 +212,8 @@ export async function runCoordinatedMilestone(opts) {
           targetFile = join(targetPrefix, `task-${taskId}.md`);
         }
         if (!targetFile) targetFile = `docs/examples/issue-${issueNumber}-${taskId}.md`;
-        const wsCtx = collectRepoContext(ws.workspaceDir, [targetFile, 'package.json']);
+        const hintFiles = [...new Set([targetFile, ...(changedByTask[taskId] ?? []), 'package.json'])];
+        const wsCtx = collectRepoContext(ws.workspaceDir, hintFiles);
         const impl = await runRoleInference({
           model,
           ollamaUrl,

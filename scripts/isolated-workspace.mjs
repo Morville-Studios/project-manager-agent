@@ -126,7 +126,7 @@ export function runIsolatedTests(workspaceDir, opts = {}) {
     LC_ALL: 'C'
   };
   try {
-    const stdout = execFileSync('npm', ['test'], {
+    const stdout = execFileSync('npm', ['test', '--silent'], {
       cwd: workspaceDir,
       encoding: 'utf8',
       timeout: timeoutMs,
