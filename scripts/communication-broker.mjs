@@ -696,6 +696,7 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
       for (const c of batch) {
         comments.push({
           id: c?.id ?? null,
+          authorId: Number.isSafeInteger(c?.user?.id) ? c.user.id : null,
           author: typeof c?.user?.login === 'string' ? c.user.login : 'unknown',
           createdAt: typeof c?.created_at === 'string' ? c.created_at : null,
           body: boundText(c?.body, maxCommentBodyLength)
@@ -754,7 +755,7 @@ export async function readAssignedDiscussion(key, trustedPolicy, workerRequest, 
  * @param {{ issueNumber: number, body: string, idempotencyKey: string, callerRole?: string, assignedAgent?: string }} workerRequest
  * @param {import('./credential-broker.mjs').BrokerRequest} [request]
  */
-export async function postAssignedComment(key, trustedPolicy, workerRequest, request = githubRequest) {
+export async function postAssignedComment(key, trustedPolicy, workerRequest, request = githubRequest, lockPrecondition) {
   const { role, issueNumber, stateFile, cooldownMs, now } = validateTrustedPolicyAndRequest(trustedPolicy, workerRequest);
   const cleanBody = validateCommentBody(workerRequest.body);
   const idempotencyKey = validateIdempotencyKey(workerRequest.idempotencyKey);
@@ -763,6 +764,7 @@ export async function postAssignedComment(key, trustedPolicy, workerRequest, req
 
   const preflight = withStateLock(stateFile, (state, save) => {
     assertNoActiveEscalationOrLease(state);
+    if (typeof lockPrecondition === 'function') lockPrecondition(state);
 
     let fromRetry = false;
     const existing = state.claims[idempotencyKey];
