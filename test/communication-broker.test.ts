@@ -12,6 +12,7 @@ import {
   readAssignedDiscussion,
   reconcileUncertainComment,
   recoverGate43AfterHttp403,
+  recoverLeaseAndRetryExhausted43,
   recoverStateAfterCrash
 } from '../scripts/communication-broker.mjs';
 
@@ -28,7 +29,8 @@ function createMockGitHub(overrides: Record<string, unknown> = {}) {
     [`GET /repos/${repo}/installation`]: {
       id: 194305360, app_id: 6264319,
       account: { login: 'Morville-Studios', type: 'Organization' },
-      repository_selection: 'selected', suspended_at: null
+      repository_selection: 'selected', suspended_at: null,
+      permissions: { issues: 'write', pull_requests: 'write', metadata: 'read' }
     },
     'POST /app/installations/194305360/access_tokens': (_m: string, _p: string, _c: string, body: any) => ({
       token: dummyToken,
@@ -518,6 +520,7 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
       auditHistoryCount: 0,
       hasActiveTokenLease: false,
       activeLeaseOperation: null,
+      hasRecoveryReservation: false,
       hasRevocationEscalation: false
     });
 
@@ -544,6 +547,7 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
       auditHistoryCount: 1,
       hasActiveTokenLease: true,
       activeLeaseOperation: 'post_comment',
+      hasRecoveryReservation: false,
       hasRevocationEscalation: false
     });
     assert.ok(!JSON.stringify(summary).includes('f'.repeat(16)));
@@ -562,5 +566,171 @@ test('exclusive crash recovery, 65m/rotation escalation clearance, and pinned #4
 
     writeFileSync(stateFile, 'x'.repeat(262145), { mode: 0o600 });
     assert.throws(() => inspectBrokerStateSummary(stateFile), /bounded read limit/);
+  });
+});
+
+test('recoverLeaseAndRetryExhausted43 enforces 65m conservative expiry, accepted permissions, non-truncated read, reservation across crashes, and revocation before commit', async () => {
+  const { createHash } = await import('node:crypto');
+  const expectedBody = '[developer] ' + liveCommentGateConfig.body + '\n\n<!-- pma-idempotency:' + liveCommentGateConfig.idempotencyKey + ' -->';
+  const expectedHash = createHash('sha256').update(expectedBody, 'utf8').digest('hex');
+
+  function seedExhaustedLease(stateFile: string, startedAt: number) {
+    writeFileSync(stateFile, JSON.stringify({
+      claims: {
+        [liveCommentGateConfig.idempotencyKey]: {
+          status: 'retry_exhausted', issueNumber: 43, role: 'developer',
+          payloadHash: expectedHash, retryConsumed: true, retriesRemaining: 0,
+          createdAt: startedAt - 60_000, updatedAt: startedAt
+        }
+      },
+      auditHistory: [{ type: 'rejected_403_attempt', issueNumber: 43, idempotencyKey: liveCommentGateConfig.idempotencyKey }],
+      lastPostedAtByIssue: {},
+      lastReservedAtByIssue: { '43': startedAt },
+      activeTokenLease: { operation: 'post_comment', issueNumber: 43, idempotencyKey: liveCommentGateConfig.idempotencyKey, startedAt },
+      recoveryReadLease: null,
+      recoveryReservation: null,
+      revocationEscalation: null
+    }), { mode: 0o600 });
+  }
+
+  // 1 & 2. Negative: <65m from ownerConfirmedServiceExitAt, missing attestation, wrong issue, or unaccepted issues:write
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: false, ownerConfirmedServiceExitAt: now
+    }, createMockGitHub().request), /ownerAttestedPermissionAccepted=true/);
+
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, { ...policy, pinnedIssues: [41] }, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, createMockGitHub().request), /pinned exclusively to issue #43/);
+
+    // Service exited only 30m ago even though lease started 70m ago -> must reject
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: recNow - 30 * 60 * 1000
+    }, createMockGitHub().request), /65 minutes/);
+
+    // Installation still has issues:read -> fails closed and blocks re-run via recoveryReservation
+    const unacceptedMock = createMockGitHub({
+      [`GET /repos/${repo}/installation`]: {
+        id: 194305360, app_id: 6264319, account: { login: 'Morville-Studios', type: 'Organization' },
+        repository_selection: 'selected', suspended_at: null,
+        permissions: { issues: 'read', pull_requests: 'write', metadata: 'read' }
+      }
+    });
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, unacceptedMock.request), /accepted issues:write/);
+    const afterFail = inspectBrokerStateSummary(stateFile);
+    assert.equal(afterFail.hasRecoveryReservation, true);
+    assert.equal(afterFail.hasActiveTokenLease, true);
+
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, createMockGitHub().request), /recovery reservation already exists/);
+  });
+
+  // 3. Negative: truncated pagination stops and preserves lease without authorizing retry
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+    const fullPage = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, user: { id: 1, login: 'u', type: 'User' }, body: 'other' }));
+    const truncMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': {
+        token: dummyToken, expires_at: new Date(recNow + 3600_000).toISOString(), permissions: { issues: 'read', metadata: 'read' }
+      },
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: fullPage,
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=2`]: fullPage
+    });
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, truncMock.request), /truncated/);
+    assert.equal(truncMock.calls.at(-1)?.method, 'DELETE');
+    assert.equal(inspectBrokerStateSummary(stateFile).issue43GateStatus, 'retry_exhausted');
+    assert.equal(inspectBrokerStateSummary(stateFile).hasActiveTokenLease, true);
+  });
+
+  // 4. Negative: revocation failure during recovery escalates and does NOT clear lease or authorize retry
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+    const revFailMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': {
+        token: dummyToken, expires_at: new Date(recNow + 3600_000).toISOString(), permissions: { issues: 'read', metadata: 'read' }
+      },
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: [],
+      'DELETE /installation/token': new Error(dummyToken)
+    });
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, revFailMock.request), /revocation failed/);
+    const s = inspectBrokerStateSummary(stateFile);
+    assert.equal(s.hasRevocationEscalation, true);
+    assert.equal(s.hasActiveTokenLease, true);
+    assert.equal(s.issue43GateStatus, 'retry_exhausted');
+  });
+
+  // 5. Positive: comment already exists on #43 -> reconciles to posted, clears lease, preserves auditHistory
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+    const foundMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': {
+        token: dummyToken, expires_at: new Date(recNow + 3600_000).toISOString(), permissions: { issues: 'read', metadata: 'read' }
+      },
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: [
+        { id: 999, user: { id: 370236166, login: 'morville-agent-developer[bot]', type: 'Bot' }, body: expectedBody }
+      ]
+    });
+    const res = await recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, foundMock.request);
+    assert.equal(res.recoveredStatus, 'reconciled_posted');
+    assert.equal(res.commentId, 999);
+    assert.equal(res.auditHistoryCount, 2);
+    assert.equal(res.tokenRevoked, true);
+    const s = inspectBrokerStateSummary(stateFile);
+    assert.equal(s.hasActiveTokenLease, false);
+    assert.equal(s.issue43GateStatus, 'posted');
+  });
+
+  // 6. Positive: non-truncated absence & >=65m elapsed -> preserves auditHistory, clears lease, sets retry_authorized (1), blocks 2nd recovery
+  await withTempState(async stateFile => {
+    seedExhaustedLease(stateFile, now);
+    const recNow = now + 70 * 60 * 1000;
+    const policy = { ...basePolicy(stateFile), pinnedIssues: [43], now: recNow };
+    const absentMock = createMockGitHub({
+      'POST /app/installations/194305360/access_tokens': {
+        token: dummyToken, expires_at: new Date(recNow + 3600_000).toISOString(), permissions: { issues: 'read', metadata: 'read' }
+      },
+      [`GET /repos/${repo}/issues/43/comments?per_page=50&page=1`]: []
+    });
+    const res = await recoverLeaseAndRetryExhausted43(key, policy, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, absentMock.request);
+    assert.equal(res.recoveredStatus, 'retry_authorized');
+    assert.equal(res.retriesRemaining, 1);
+    assert.equal(res.auditHistoryCount, 2);
+    assert.equal(res.tokenRevoked, true);
+    assert.deepEqual(absentMock.calls.find(c => c.method === 'POST')?.body, {
+      repository_ids: [1499961954], permissions: { issues: 'read' }
+    });
+    assert.equal(absentMock.calls.at(-1)?.method, 'DELETE');
+
+    const s = inspectBrokerStateSummary(stateFile);
+    assert.equal(s.hasActiveTokenLease, false);
+    assert.equal(s.hasRecoveryReservation, false);
+    assert.equal(s.issue43GateStatus, 'retry_authorized');
+    assert.equal(s.issue43RetriesRemaining, 1);
+    assert.equal(s.auditHistoryCount, 2);
+
+    await assert.rejects(() => recoverLeaseAndRetryExhausted43(key, { ...policy, now: recNow + 1000 }, {
+      ownerAttestedPermissionAccepted: true, ownerConfirmedServiceExitAt: now
+    }, absentMock.request), /already been completed/);
   });
 });

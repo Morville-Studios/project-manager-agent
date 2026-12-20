@@ -148,6 +148,28 @@ function verifyRepositories(result) {
 }
 
 /**
+ * Verifies App identity, selected-repository installation, and an accepted installation permission
+ * via App JWT without minting any installation access token.
+ *
+ * @param {string | Buffer} key
+ * @param {string} permissionName
+ * @param {'read' | 'write'} expectedLevel
+ * @param {BrokerRequest} [request]
+ * @param {number} [now]
+ */
+export async function verifyInstallationPermission(key, permissionName, expectedLevel, request = githubRequest, now = Date.now()) {
+  const jwt = appJwt(key, now);
+  verifyApp(await request('GET', '/app', jwt));
+  const installation = await request('GET', '/repos/' + repo + '/installation', jwt);
+  const installationId = verifyInstallation(installation);
+  const actualLevel = installation?.permissions?.[permissionName];
+  if (actualLevel !== expectedLevel) {
+    deny('Installation does not have accepted ' + permissionName + ':' + expectedLevel + ' permission.');
+  }
+  return { installationId, permissionName, level: actualLevel };
+}
+
+/**
  * Mints a single-repository, exact-permission installation token and verifies its scope.
  * Never returns the token outside the trusted broker module.
  *

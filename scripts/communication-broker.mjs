@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { brokerConfig, BrokerError, deny, githubRequest, mintVerifiedToken, revokeToken } from './credential-broker.mjs';
+import { brokerConfig, BrokerError, deny, githubRequest, mintVerifiedToken, revokeToken, verifyInstallationPermission } from './credential-broker.mjs';
 
 const { appId, botUserId, botLogin, repo, repoId } = brokerConfig;
 const allowedRoles = new Set(['developer']);
@@ -121,6 +121,8 @@ function emptyState() {
     lastPostedAtByIssue: {},
     lastReservedAtByIssue: {},
     activeTokenLease: null,
+    recoveryReadLease: null,
+    recoveryReservation: null,
     revocationEscalation: null
   };
 }
@@ -134,6 +136,8 @@ function normalizeState(parsed) {
     lastPostedAtByIssue: parsed.lastPostedAtByIssue,
     lastReservedAtByIssue: parsed.lastReservedAtByIssue ?? {},
     activeTokenLease: parsed.activeTokenLease ?? null,
+    recoveryReadLease: parsed.recoveryReadLease ?? null,
+    recoveryReservation: parsed.recoveryReservation ?? null,
     revocationEscalation: parsed.revocationEscalation ?? null
   };
 }
@@ -208,8 +212,10 @@ function withStateLock(stateFile, fn, now = Date.now()) {
 function assertNoActiveEscalationOrLease(state) {
   if (state.revocationEscalation?.active)
     deny('Active token revocation escalation in persistent state; owner clearance required.');
-  if (state.activeTokenLease)
+  if (state.activeTokenLease || state.recoveryReadLease)
     deny('Active or unrevoked token lease exists in persistent state; owner recovery required.');
+  if (state.recoveryReservation)
+    deny('An incomplete recovery reservation exists in persistent state; owner inspection required.');
 }
 
 function finalizeTokenRevocation(stateFile, expectedLeaseOp, now) {
@@ -284,8 +290,9 @@ export function summarizeBrokerStateText(rawText) {
     issue43GateStatus: rawGateStatus === null ? null : (allowedClaimStatuses.has(rawGateStatus) ? rawGateStatus : 'other'),
     issue43RetriesRemaining: Number.isSafeInteger(gateClaim?.retriesRemaining) ? gateClaim.retriesRemaining : null,
     auditHistoryCount: state.auditHistory.length,
-    hasActiveTokenLease: Boolean(state.activeTokenLease),
+    hasActiveTokenLease: Boolean(state.activeTokenLease || state.recoveryReadLease),
     activeLeaseOperation: rawLeaseOp === null ? null : (allowedLeaseOperations.has(rawLeaseOp) ? rawLeaseOp : 'other'),
+    hasRecoveryReservation: Boolean(state.recoveryReservation),
     hasRevocationEscalation: Boolean(state.revocationEscalation?.active)
   };
 }
@@ -310,6 +317,7 @@ export function inspectBrokerStateSummary(stateFile) {
         auditHistoryCount: 0,
         hasActiveTokenLease: false,
         activeLeaseOperation: null,
+        hasRecoveryReservation: false,
         hasRevocationEscalation: false
       };
     }
@@ -322,6 +330,169 @@ export function inspectBrokerStateSummary(stateFile) {
     if (error instanceof BrokerError) throw error;
     deny('Durable idempotency state could not be read.');
   }
+}
+
+/**
+ * Targeted owner-authenticated recovery for issue #43 retry_exhausted + active post_comment lease (ARCH-43-47-02).
+ * Preserves activeTokenLease and records a single-use recoveryReservation BEFORE calling GitHub.
+ * Verifies >=65m elapsed from last possible mint, accepted issues:write installation metadata,
+ * non-truncated read-only #43 comment check, and verified token revocation BEFORE committing retry_authorized.
+ *
+ * @param {string | Buffer} key
+ * @param {{ callerRole: string, expectedAssignedAgent: string, pinnedIssues: number[], stateFile: string, now?: number }} trustedPolicy
+ * @param {{ ownerAttestedPermissionAccepted: boolean, ownerConfirmedServiceExitAt: number }} attestation
+ * @param {import('./credential-broker.mjs').BrokerRequest} [request]
+ */
+export async function recoverLeaseAndRetryExhausted43(key, trustedPolicy, attestation, request = githubRequest) {
+  if (!attestation || attestation.ownerAttestedPermissionAccepted !== true)
+    deny('Explicit ownerAttestedPermissionAccepted=true attestation is required.');
+  if (!trustedPolicy || !Array.isArray(trustedPolicy.pinnedIssues) ||
+      trustedPolicy.pinnedIssues.length !== 1 || trustedPolicy.pinnedIssues[0] !== liveCommentGateConfig.issueNumber)
+    deny('Lease recovery gate is pinned exclusively to issue #' + liveCommentGateConfig.issueNumber + '.');
+
+  const { stateFile, now } = validateTrustedPolicyAndRequest(trustedPolicy, { issueNumber: liveCommentGateConfig.issueNumber });
+  const exitAt = attestation.ownerConfirmedServiceExitAt;
+  if (!Number.isSafeInteger(exitAt) || exitAt <= 0 || exitAt > now)
+    deny('Valid trusted ownerConfirmedServiceExitAt timestamp is required.');
+
+  const expectedPayload = formatCommentPayload('developer', liveCommentGateConfig.body, liveCommentGateConfig.idempotencyKey);
+  const expectedHash = sha256Hex(expectedPayload);
+
+  const preflight = withStateLock(stateFile, (state, save) => {
+    if (state.revocationEscalation?.active)
+      deny('Active token revocation escalation in persistent state; owner clearance required.');
+    if (state.recoveryReadLease)
+      deny('Active recovery_read lease already exists; owner inspection required.');
+    if (state.recoveryReservation)
+      deny('Single-use recovery reservation already exists across crashes; no further automated recovery permitted.');
+    if (state.auditHistory.some(e => e?.type === 'lease_and_retry_exhausted_recovery' && e.idempotencyKey === liveCommentGateConfig.idempotencyKey))
+      deny('One-time #43 lease recovery has already been completed.');
+
+    const existing = state.claims[liveCommentGateConfig.idempotencyKey];
+    if (!existing || existing.issueNumber !== liveCommentGateConfig.issueNumber ||
+        existing.status !== 'retry_exhausted' || existing.retriesRemaining !== 0 ||
+        existing.payloadHash !== expectedHash)
+      deny('No matching retry_exhausted #43 gate claim found for lease recovery.');
+
+    const lease = state.activeTokenLease;
+    if (!lease || lease.operation !== 'post_comment' || lease.issueNumber !== liveCommentGateConfig.issueNumber)
+      deny('No matching post_comment activeTokenLease found for #43 recovery.');
+
+    const lastPossibleMintAt = Math.max(lease.startedAt ?? 0, existing.updatedAt ?? 0, exitAt);
+    if (now - lastPossibleMintAt < minTokenExpiryWaitMs)
+      deny('Cannot recover active lease before 65 minutes have elapsed since last possible mint.');
+
+    state.recoveryReservation = {
+      key: liveCommentGateConfig.idempotencyKey,
+      startedAt: now,
+      priorLease: { ...lease },
+      lastPossibleMintAt
+    };
+    state.recoveryReadLease = { operation: 'recovery_read', issueNumber: liveCommentGateConfig.issueNumber, startedAt: now };
+    save(state);
+    return { lastPossibleMintAt };
+  }, now);
+
+  let token;
+  let foundMatch = null;
+  let truncated = false;
+  let failure;
+  let revoked = false;
+  try {
+    await verifyInstallationPermission(key, 'issues', 'write', request, now);
+    const minted = await mintVerifiedToken(key, { issues: 'read' }, { issues: 'read', metadata: 'read' }, request, now);
+    token = minted.token;
+    for (let page = 1; page <= maxCommentPages; page++) {
+      const batch = await request('GET', '/repos/' + repo + '/issues/' + liveCommentGateConfig.issueNumber + '/comments?per_page=' + defaultPerPage + '&page=' + page, token);
+      if (!Array.isArray(batch)) deny('Unexpected recovery comments response.');
+      foundMatch = batch.find(c =>
+        verifyBotIdentity(c?.user) &&
+        Number.isSafeInteger(c?.id) && c.id > 0 &&
+        typeof c?.body === 'string' &&
+        sha256Hex(c.body) === expectedHash
+      ) ?? null;
+      if (foundMatch) break;
+      if (batch.length < defaultPerPage) break;
+      if (page === maxCommentPages) truncated = true;
+    }
+  } catch (error) {
+    failure = error instanceof BrokerError ? error : new BrokerError('Lease recovery read check failed; inspect trusted service status.');
+  } finally {
+    if (token) {
+      try {
+        await revokeToken(token, request);
+        revoked = true;
+      } catch {
+        withStateLock(stateFile, (state, save) => {
+          state.revocationEscalation = { active: true, detectedAt: now, operation: 'recovery_read', issueNumber: liveCommentGateConfig.issueNumber };
+          state.recoveryReadLease = null;
+          save(state);
+        }, now);
+        failure = new BrokerError('Installation token revocation failed during recovery; treat token as live until expiry and escalate.');
+      }
+      token = undefined;
+    } else if (failure) {
+      withStateLock(stateFile, (state, save) => {
+        state.recoveryReadLease = null;
+        save(state);
+      }, now);
+    }
+  }
+
+  if (failure) throw failure;
+  if (!revoked) deny('Recovery read token revocation was not verified.');
+
+  if (truncated && !foundMatch) {
+    withStateLock(stateFile, (state, save) => {
+      state.recoveryReadLease = null;
+      save(state);
+    }, now);
+    deny('Comment pagination was truncated; absence is inconclusive, stopping recovery.');
+  }
+
+  return withStateLock(stateFile, (state, save) => {
+    const existing = state.claims[liveCommentGateConfig.idempotencyKey];
+    if (!existing || existing.status !== 'retry_exhausted' || !state.recoveryReservation)
+      deny('Recovery state changed concurrently before final commit.');
+
+    state.auditHistory.push({
+      type: 'lease_and_retry_exhausted_recovery',
+      issueNumber: liveCommentGateConfig.issueNumber,
+      idempotencyKey: liveCommentGateConfig.idempotencyKey,
+      payloadHash: expectedHash,
+      priorClaim: { ...existing },
+      priorActiveTokenLease: state.activeTokenLease ? { ...state.activeTokenLease } : null,
+      lastPossibleMintAt: preflight.lastPossibleMintAt,
+      ownerConfirmedServiceExitAt: exitAt,
+      recoveredAt: now
+    });
+    state.activeTokenLease = null;
+    state.recoveryReadLease = null;
+    state.recoveryReservation = null;
+
+    if (foundMatch) {
+      state.claims[liveCommentGateConfig.idempotencyKey] = {
+        ...existing,
+        status: 'posted',
+        commentId: foundMatch.id,
+        retriesRemaining: 0,
+        updatedAt: now
+      };
+      state.lastPostedAtByIssue[String(liveCommentGateConfig.issueNumber)] = now;
+      save(state);
+      return { recoveredStatus: 'reconciled_posted', commentId: foundMatch.id, auditHistoryCount: state.auditHistory.length, tokenRevoked: true };
+    }
+
+    state.claims[liveCommentGateConfig.idempotencyKey] = {
+      ...existing,
+      status: 'retry_authorized',
+      retriesRemaining: 1,
+      retryConsumed: false,
+      updatedAt: now
+    };
+    save(state);
+    return { recoveredStatus: 'retry_authorized', retriesRemaining: 1, auditHistoryCount: state.auditHistory.length, tokenRevoked: true };
+  }, now);
 }
 
 /**

@@ -5,7 +5,7 @@ export LC_ALL=C
 umask 077
 fail() { printf 'Broker deployment stopped: %s\n' "$*" >&2; exit 1; }
 mode="${1:---prepare}"
-[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 || "$mode" == --inspect-state ) ]] || fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, or --inspect-state.'
+[[ $# -le 1 && ( "$mode" == --prepare || "$mode" == --verify || "$mode" == --verify-comment || "$mode" == --recover-comment-43 || "$mode" == --recover-lease-43 || "$mode" == --inspect-state ) ]] || fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, or --inspect-state.'
 [[ "$(id -u)" != 0 && -t 0 && -t 1 ]] || fail 'Use an interactive non-root owner terminal.'
 scriptdir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo="$(dirname "$scriptdir")"
@@ -73,7 +73,7 @@ if [[ "$mode" == --inspect-state ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
   live_state=/var/lib/private/project-manager-agent-broker/comm-state.json
   if ! sudo -n test -f "$live_state"; then
-    printf '%s\n' 'PASS: Categorical broker state summary: {"exists":false,"claimCount":0,"claimStatuses":{},"issue43GateStatus":null,"issue43RetriesRemaining":null,"auditHistoryCount":0,"hasActiveTokenLease":false,"activeLeaseOperation":null,"hasRevocationEscalation":false}'
+    printf '%s\n' 'PASS: Categorical broker state summary: {"exists":false,"claimCount":0,"claimStatuses":{},"issue43GateStatus":null,"issue43RetriesRemaining":null,"auditHistoryCount":0,"hasActiveTokenLease":false,"activeLeaseOperation":null,"hasRecoveryReservation":false,"hasRevocationEscalation":false}'
     exit 0
   fi
   sudo -n systemd-run --unit=ai-box-broker-state-inspect --wait --pipe --collect \
@@ -201,6 +201,25 @@ if ! sudo -n test -f "$credential"; then
   printf '%s\n' 'Encrypted credential provisioned. Retain/remove the downloaded plaintext under owner-controlled recovery policy; never upload or commit it.'
 fi
 [[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
+if [[ "$mode" == --recover-lease-43 ]]; then
+  if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
+  observed_exit="$(sudo -n systemctl show ai-box-broker-live-comment.service -p InactiveEnterTimestamp --value 2>/dev/null || true)"
+  printf 'Observed InactiveEnterTimestamp (if present): %s\n' "${observed_exit:-none}"
+  read -r -p 'Confirm last service exit timestamp (ISO/UTC, or Enter for observed): ' exit_input
+  exit_ts="${exit_input:-$observed_exit}"
+  [[ -n "$exit_ts" ]] || fail 'Confirmed service exit timestamp is required.'
+  exit_sec="$(date -u -d "$exit_ts" +%s 2>/dev/null)" || fail 'Invalid service exit timestamp.'
+  [[ "$exit_sec" =~ ^[0-9]+$ ]] || fail 'Invalid parsed timestamp.'
+  exit_ms=$(( exit_sec * 1000 ))
+  read -r -p 'Attest accepted installation permissions and absence of #43 bot comment. Type RECOVER-LEASE-ISSUE-43: ' lease_approval
+  [[ "$lease_approval" == RECOVER-LEASE-ISSUE-43 ]] || fail 'Lease recovery attestation not provided.'
+  sudo -n systemd-run --unit=ai-box-broker-live-comment --wait --pipe --collect "${sandbox[@]}" \
+    -p StateDirectory=project-manager-agent-broker -p StateDirectoryMode=0700 \
+    -p "SetEnvironment=OWNER_CONFIRMED_SERVICE_EXIT_MS=$exit_ms" \
+    -p "LoadCredentialEncrypted=developer-app-key:$credential" "$node" "$dest/broker-service.mjs" --recover-lease-43
+  printf '%s\n' 'PASS: Owner-operated #43 lease recovery complete. Run setup:broker-state to verify.'
+  exit 0
+fi
 if [[ "$mode" == --recover-comment-43 ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is already active.'; fi
   printf '%s\n' 'This owner-operated recovery checks #43 for an existing bot comment, preserves the prior 403 claim in auditHistory, and authorizes at most one retry.'

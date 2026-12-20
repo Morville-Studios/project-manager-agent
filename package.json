@@ -14,6 +14,7 @@
     "setup:broker-live": "bash scripts/broker-deploy.sh --verify",
     "setup:broker-comment": "bash scripts/broker-deploy.sh --verify-comment",
     "setup:broker-recover-43": "bash scripts/broker-deploy.sh --recover-comment-43",
+    "setup:broker-recover-lease-43": "bash scripts/broker-deploy.sh --recover-lease-43",
     "setup:broker-state": "bash scripts/broker-deploy.sh --inspect-state",
     "setup:publish": "node scripts/setup.ts --publish",
     "test": "node --test test/*.test.ts"
