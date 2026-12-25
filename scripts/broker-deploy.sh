@@ -10,11 +10,11 @@ for arg in "$@"; do
   case "$arg" in
     --strict-prompts) strict_prompts=1 ;;
     --dev-prompts) strict_prompts=0 ;;
-    --prepare|--verify|--verify-comment|--recover-comment-43|--recover-lease-43|--ticket-comm|--inspect-state)
+    --prepare|--verify|--verify-planner|--verify-comment|--recover-comment-43|--recover-lease-43|--ticket-comm|--inspect-state)
       [[ -z "$mode" ]] || fail 'Specify at most one deployment mode.'
       mode="$arg"
       ;;
-    *) fail 'Expected --prepare, --verify, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state (optional --strict-prompts or --dev-prompts).' ;;
+    *) fail 'Expected --prepare, --verify, --verify-planner, --verify-comment, --recover-comment-43, --recover-lease-43, --ticket-comm, or --inspect-state (optional --strict-prompts or --dev-prompts).' ;;
   esac
 done
 mode="${mode:---prepare}"
@@ -121,10 +121,14 @@ else
 fi
 store=/etc/credstore.encrypted/project-manager-agent
 case "$profile_choice" in
-  TPM2) profile=host+tpm2; credential="$store/developer-app-tpm2.cred"
+  TPM2) profile=host+tpm2
+    if [[ "$mode" == --verify-planner ]]; then credential="$store/planner-app-tpm2.cred"
+    else credential="$store/developer-app-tpm2.cred"; fi
     tpm="$(systemd-analyze has-tpm2 2>/dev/null)" || fail 'TPM2 not available; no downgrade.'
     [[ "${tpm%%$'\n'*}" == yes ]] || fail 'TPM2 not detected; no downgrade.';;
-  HOST) profile=host; credential="$store/developer-app-host.cred";;
+  HOST) profile=host
+    if [[ "$mode" == --verify-planner ]]; then credential="$store/planner-app-host.cred"
+    else credential="$store/developer-app-host.cred"; fi;;
   *) fail 'Explicit profile required.';;
 esac
 sudo -v || fail 'Local privilege authentication failed.'
@@ -133,7 +137,7 @@ dest=/opt/project-manager-agent-broker
 [[ ! -L "$dest" ]] || fail 'Deployment path is a symlink.'
 sudo -n install -d -o root -g root -m 0755 "$dest"
 trusted_path "$dest" || fail 'Deployment directory is not root-owned and protected.'
-for file in credential-broker.mjs communication-broker.mjs developer-comm.mjs broker-service.mjs; do
+for file in credential-broker.mjs communication-broker.mjs developer-comm.mjs planner-broker.mjs broker-service.mjs; do
   [[ ! -L "$dest/$file" ]] || fail 'Existing deployment file is a symlink.'
   sudo -n install -o root -g root -m 0644 "$scriptdir/$file" "$dest/$file"
 done
@@ -217,7 +221,13 @@ if ! sudo -n test -d "$store"; then sudo -n install -d -o root -g root -m 0700 "
 [[ "$(sudo -n stat -c '%u:%a:%F' "$store")" == '0:700:directory' ]] || fail 'Unexpected dedicated credential store permissions.'
 if sudo -n test -L "$credential"; then fail 'Encrypted credential path is a symlink.'; fi
 if ! sudo -n test -f "$credential"; then
-  printf '%s\n' 'Install the developer App on ONLY project-manager-agent and generate its key in authenticated GitHub settings. Never paste it here.'
+  if [[ "$mode" == --verify-planner ]]; then
+    cred_name=planner-app-key
+    printf '%s\n' 'Install morville-agent-planner (appId 6262730) with Org Projects R/W + Repo Issues R/W and generate its private key.'
+  else
+    cred_name=developer-app-key
+    printf '%s\n' 'Install the developer App on ONLY project-manager-agent and generate its key in authenticated GitHub settings. Never paste it here.'
+  fi
   read -r -e -p 'Local downloaded private key file path (not the key text): ' keyfile
   [[ -f "$keyfile" && ! -L "$keyfile" && "$(stat -c %u "$keyfile")" == "$(id -u)" ]] || fail 'Expected owner-owned regular key file.'
   [[ "$(stat -c %s "$keyfile")" -gt 0 && "$(stat -c %s "$keyfile")" -le 16384 ]] || fail 'Unexpected key file size.'
@@ -225,12 +235,18 @@ if ! sudo -n test -f "$credential"; then
   provision="$(sudo -n mktemp -d "$store/.ai-box-dev.XXXXXXXX")"
   [[ "$provision" == "$store"/.ai-box-dev.* ]] || fail 'Unexpected provisioning path.'
   # Pass plaintext via stdin, not args/environment/logs. No overwrite of existing credential.
-  cat -- "$keyfile" | sudo -n systemd-creds encrypt --with-key="$profile" --name=developer-app-key - "$provision/key.cred"
+  cat -- "$keyfile" | sudo -n systemd-creds encrypt --with-key="$profile" --name="$cred_name" - "$provision/key.cred"
   sudo -n chmod 600 "$provision/key.cred"
   sudo -n ln -- "$provision/key.cred" "$credential"
   printf '%s\n' 'Encrypted credential provisioned. Retain/remove the downloaded plaintext under owner-controlled recovery policy; never upload or commit it.'
 fi
 [[ "$(sudo -n stat -c '%u:%a:%F' "$credential")" == '0:600:regular file' ]] || fail 'Unexpected encrypted credential ownership/type/mode.'
+if [[ "$mode" == --verify-planner ]]; then
+  sudo -n systemd-run --unit="ai-box-planner-read-$suffix" --wait --pipe --collect "${sandbox[@]}" \
+    -p "LoadCredentialEncrypted=planner-app-key:$credential" "$node" "$dest/broker-service.mjs" --verify-planner-read-only
+  printf '%s\n' 'PASS: Owner-operated Planner App read-only Project #1 verification complete. Token revoked.'
+  exit 0
+fi
 if [[ "$mode" == --ticket-comm ]]; then
   if sudo -n systemctl is-active --quiet ai-box-broker-live-comment.service; then fail 'Live comment/recovery unit is currently active.'; fi
   confirm_action TICKET-COMM 'Confirm owner-operated assigned-ticket broker action. Type TICKET-COMM: ' || fail 'Ticket communication not approved.'

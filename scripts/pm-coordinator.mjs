@@ -1,6 +1,7 @@
 // Unified AI-BOX Project Manager & Orchestrator Runtime (#54, #56, #48, #39, #37).
 // Connects GitHub event ingestion + Project #1 DAG planning + local Ollama multi-role
 // isolated execution + real npm test + SEC-002 passkey grant creation in one durable loop.
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -301,14 +302,20 @@ export async function runCoordinatedMilestone(opts) {
 
     // 5. Capture reproducible patch artifact and propose SEC-002 grant if verified
     const patchPath = capturePatchArtifact(ws.workspaceDir, stateDir, issueNumber, ws.baseSha, latestCommitSha);
+    const patchDigest = patchPath && existsSync(patchPath)
+      ? createHash('sha256').update(readFileSync(patchPath)).digest('hex')
+      : null;
+    const repoSlug = opts.repoSlug ?? 'Morville-Studios/project-manager-agent';
     let sec002Grant = null;
     if (evidence.status === 'ready_for_chief_review') {
       const action = {
         operation: 'submit_coordinated_milestone',
+        repo: repoSlug,
         issueNumber,
         milestoneId: evidence.milestoneId,
         baseSha: ws.baseSha,
         commitSha: latestCommitSha,
+        patchDigest,
         changedFiles: Object.values(changedByTask).flat(),
         testsPassed: true,
         tasksVerified: evidence.tasksVerified
@@ -437,6 +444,8 @@ export function deliverApprovedPatch({
   patchPath,
   targetRepoDir,
   stateDir,
+  expectedOperation = 'submit_coordinated_milestone',
+  expectedRepo = 'Morville-Studios/project-manager-agent',
   branchName,
   verifyTests = false,
   pushBranch = false,
@@ -448,7 +457,25 @@ export function deliverApprovedPatch({
 }) {
   if (!patchPath || !existsSync(patchPath)) fail('Verified patchPath is required for delivery.');
   if (!targetRepoDir || !existsSync(targetRepoDir)) fail('Valid targetRepoDir is required.');
+  if (action?.operation !== expectedOperation) fail(`Unexpected SEC-002 operation '${action?.operation}', expected '${expectedOperation}'.`);
+  if (action?.repo && expectedRepo && action.repo !== expectedRepo) fail(`Repo mismatch '${action.repo}' !== '${expectedRepo}'.`);
+
+  const patchBytes = readFileSync(resolve(patchPath));
+  const actualPatchDigest = createHash('sha256').update(patchBytes).digest('hex');
+  if (action?.patchDigest && actualPatchDigest !== action.patchDigest) {
+    fail('Patch digest mismatch against SEC-002 approved payload.');
+  }
+  if (action?.commitSha && !patchBytes.toString('utf8').includes(String(action.commitSha).slice(0, 12))) {
+    fail('Patch artifact commit header does not match SEC-002 approved commitSha.');
+  }
+
   const consumed = consumeMilestoneGrant({ authDbPath, authId, action, callerId });
+  if (consumed.scope?.patchDigest && consumed.scope.patchDigest !== actualPatchDigest) {
+    fail('Consumed grant patchDigest does not match patch file.');
+  }
+  if (consumed.scope?.repo && expectedRepo && consumed.scope.repo !== expectedRepo) {
+    fail('Consumed grant repository does not match expected delivery repository.');
+  }
 
   if (branchName) {
     execFileSync('git', ['checkout', '-B', branchName], { cwd: targetRepoDir, encoding: 'utf8', timeout: 15_000 });

@@ -270,6 +270,38 @@ export async function pollAndDispatchReadyQueue({
   };
 }
 
+/**
+ * Executes a bounded SEC-002-authorized pilot or resumable batch reconciliation via Temporal SDK Workflow.
+ */
+export async function dispatchReconciliationBatchViaTemporal({
+  temporalAddress = '127.0.0.1:7233',
+  namespace = 'default',
+  taskQueue = 'pma-coord',
+  batchId = 'pilot-batch-1',
+  cards,
+  sec002AuthId,
+  sec002Action,
+  commentOnAll = true,
+  dryRun = false,
+  workflowId
+} = {}) {
+  const wfId = workflowId ?? `reconcile-${String(batchId).replace(/[^A-Za-z0-9_-]/g, '-')}-${Date.now().toString(36)}`;
+  const conn = await Connection.connect({ address: temporalAddress });
+  try {
+    const client = new Client({ connection: conn, namespace });
+    const handle = await client.workflow.start('boardReconciliationWorkflow', {
+      taskQueue,
+      workflowId: wfId,
+      workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
+      args: [{ batchId, cards, sec002AuthId, sec002Action, commentOnAll, dryRun }]
+    });
+    const result = await handle.result();
+    return { workflowId: wfId, runId: handle.firstExecutionRunId, ...result };
+  } finally {
+    await conn.close();
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2);
   const flag = (name, def = '') => {
