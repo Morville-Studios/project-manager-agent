@@ -482,7 +482,7 @@ export function renderReconciliationMarkdown(plan) {
 
   for (const r of plan.issuePlan) {
     const ev = (r.evidenceLinks ?? []).slice(0, 3).join('; ') || 'Repo audit';
-    const esc = s => String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+    const esc = s => String(s ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     lines.push(`| [#${r.number}](${r.url}) ${esc(r.title)} | ${r.currentStatus} | **${r.proposedStatus}** | \`${r.classification}\` | \`${r.responsibleRole}\` | ${esc(ev)} | ${esc(r.reason)} | ${esc(r.requiredAuthorization)} |`);
   }
 
@@ -499,7 +499,7 @@ export function renderReconciliationMarkdown(plan) {
       '| PR | Current | Proposed | Evidence | Responsible Role |',
       '| --- | --- | --- | --- | --- |');
     for (const p of plan.prPlan) {
-      const esc = s => String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+      const esc = s => String(s ?? '').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
       lines.push(`| [PR #${p.number}](${p.url}) ${esc(p.title)} | ${p.currentStatus} | **${p.proposedStatus}** | ${esc(p.evidenceLinks.join('; '))} | \`${p.responsibleRole}\` |`);
     }
   }
