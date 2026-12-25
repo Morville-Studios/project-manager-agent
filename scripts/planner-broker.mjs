@@ -5,6 +5,7 @@ import { createPrivateKey, sign } from 'node:crypto';
 import { BrokerError, deny, revokeToken } from './credential-broker.mjs';
 
 export const plannerBrokerConfig = Object.freeze({
+  appId: 6262730,
   appSlug: 'morville-agent-planner',
   org: 'Morville-Studios',
   projectNumber: 1,
@@ -33,7 +34,7 @@ function signPlannerJwt(pem, appId, now) {
 }
 
 export async function plannerGithubRequest(method, path, credential, body) {
-  if (!/^\/(?:app|orgs\/Morville-Studios\/installation|app\/installations\/\d+\/access_tokens|installation\/token|graphql)(?:$|\?)/.test(path)) {
+  if (!/^\/(?:app|orgs\/Morville-Studios\/installation|app\/installations\/\d+\/access_tokens|installation\/token|graphql|repos\/Morville-Studios\/project-manager-agent\/issues\/\d+\/comments)(?:$|\?)/.test(path)) {
     deny('Disallowed endpoint for Planner broker: ' + path);
   }
   let response;
@@ -64,8 +65,18 @@ export async function plannerGithubRequest(method, path, credential, body) {
   return JSON.parse(await response.text());
 }
 
-async function mintPlannerToken(key, { appId, appSlug = plannerBrokerConfig.appSlug, level = 'read' }, request = plannerGithubRequest, now = Date.now()) {
-  if (level !== 'read' && level !== 'write') deny('Planner token permission level must be read or write.');
+async function mintPlannerToken(
+  key,
+  { appId = plannerBrokerConfig.appId, appSlug = plannerBrokerConfig.appSlug, permissions = { organization_projects: 'read' } },
+  request = plannerGithubRequest,
+  now = Date.now()
+) {
+  const allowedEntries = Object.entries(permissions);
+  if (allowedEntries.length !== 1 || !['organization_projects', 'issues'].includes(allowedEntries[0][0]) ||
+      (allowedEntries[0][1] !== 'read' && allowedEntries[0][1] !== 'write')) {
+    deny('Planner token supports only a single permission (organization_projects or issues: read|write).');
+  }
+  const [permName, permLevel] = allowedEntries[0];
   const jwt = signPlannerJwt(key, appId, now);
   const app = await request('GET', '/app', jwt);
   if (app?.id !== appId || app.slug !== appSlug || app.owner?.login !== plannerBrokerConfig.org || app.owner?.type !== 'Organization') {
@@ -75,33 +86,39 @@ async function mintPlannerToken(key, { appId, appSlug = plannerBrokerConfig.appS
   if (!Number.isSafeInteger(inst?.id) || inst.id <= 0 || inst.app_id !== appId || inst.suspended_at !== null) {
     deny('Unexpected or suspended Planner App installation.');
   }
-  const requested = { organization_projects: level };
-  const minted = await request('POST', `/app/installations/${inst.id}/access_tokens`, jwt, { permissions: requested });
+  const tokenBody = permName === 'issues' ? { repository_ids: [plannerBrokerConfig.repoId], permissions } : { permissions };
+  const minted = await request('POST', `/app/installations/${inst.id}/access_tokens`, jwt, tokenBody);
   if (typeof minted?.token !== 'string' || !tokenPattern.test(minted.token)) {
     deny('Planner installation token minting returned invalid response.');
   }
   const perms = minted?.permissions;
-  if (!perms || perms.organization_projects !== level || Object.keys(perms).some(k => k !== 'organization_projects')) {
+  const extraKeys = perms ? Object.keys(perms).filter(k => k !== permName && !(permName === 'issues' && k === 'metadata' && perms[k] === 'read')) : [];
+  if (!perms || perms[permName] !== permLevel || extraKeys.length > 0) {
     try { await revokeToken(minted.token, request); } catch { deny('Planner token revocation failed after scope mismatch.'); }
     deny('Minted Planner token permission scope is not exact.');
   }
   return { token: minted.token, installationId: inst.id };
 }
 
-export const project1ReadQuery = `query($org:String!, $num:Int!) {
+export const project1ReadQuery = `query($org:String!, $num:Int!, $after:String) {
   organization(login:$org) {
     projectV2(number:$num) {
       id title
       fields(first:20) {
         nodes { ... on ProjectV2SingleSelectField { id name options { id name } } }
       }
-      items(first:50) {
+      items(first:50, after:$after) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id
           fieldValues(first:12) {
             nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } } }
           }
-          content { ... on Issue { number title url state } }
+          content {
+            __typename
+            ... on Issue { number title url state }
+            ... on PullRequest { number title url state merged mergedAt }
+          }
         }
       }
     }
@@ -114,24 +131,16 @@ export const project1UpdateMutation = `mutation($p:ID!,$i:ID!,$f:ID!,$v:String!)
   }
 }`;
 
-/**
- * Reads Organization Project #1 via scoped Planner App installation token and revokes token in finally.
- */
-export async function readProject1ViaPlannerApp(key, { appId, appSlug }, request = plannerGithubRequest, now = Date.now()) {
+async function withRevokedPlannerToken(key, tokenOpts, request, now, fn) {
   let token;
   let failure;
-  let project;
+  let output;
   try {
-    const minted = await mintPlannerToken(key, { appId, appSlug, level: 'read' }, request, now);
+    const minted = await mintPlannerToken(key, tokenOpts, request, now);
     token = minted.token;
-    const res = await request('POST', '/graphql', token, {
-      query: project1ReadQuery,
-      variables: { org: plannerBrokerConfig.org, num: plannerBrokerConfig.projectNumber }
-    });
-    project = res?.data?.organization?.projectV2;
-    if (!project?.id) deny('Project #1 not returned from GraphQL via Planner App.');
+    output = await fn(token, minted.installationId);
   } catch (err) {
-    failure = err instanceof BrokerError ? err : new BrokerError(err?.message ?? 'Planner Project #1 read failed.');
+    failure = err instanceof BrokerError ? err : new BrokerError(err?.message ?? 'Planner broker operation failed.');
   } finally {
     if (token) {
       try { await revokeToken(token, request); }
@@ -140,21 +149,43 @@ export async function readProject1ViaPlannerApp(key, { appId, appSlug }, request
     }
   }
   if (failure) throw failure;
-  return { project, tokenRevoked: true, authSource: 'planner_app_broker' };
+  return output;
+}
+
+/**
+ * Reads Organization Project #1 via scoped Planner App installation token (with bounded pagination check) and revokes token in finally.
+ */
+export async function readProject1ViaPlannerApp(key, { appId = plannerBrokerConfig.appId, appSlug = plannerBrokerConfig.appSlug } = {}, request = plannerGithubRequest, now = Date.now()) {
+  return withRevokedPlannerToken(key, { appId, appSlug, permissions: { organization_projects: 'read' } }, request, now, async token => {
+    const allNodes = [];
+    let after = null;
+    let project = null;
+    for (let page = 0; page < 4; page++) {
+      const res = await request('POST', '/graphql', token, {
+        query: project1ReadQuery,
+        variables: { org: plannerBrokerConfig.org, num: plannerBrokerConfig.projectNumber, after }
+      });
+      const p = res?.data?.organization?.projectV2;
+      if (!p?.id) deny('Project #1 not returned from GraphQL via Planner App.');
+      project = p;
+      allNodes.push(...(p.items?.nodes ?? []));
+      if (!p.items?.pageInfo?.hasNextPage) break;
+      if (page === 3) deny('Project #1 pagination exceeded 4-page safety bound.');
+      after = p.items.pageInfo.endCursor;
+    }
+    project.items = { ...project.items, nodes: allNodes };
+    return { project, tokenRevoked: true, authSource: 'planner_app_broker' };
+  });
 }
 
 /**
  * Updates pinned Project #1 single-select fields via scoped Planner App write token and revokes immediately.
  */
-export async function updateProject1FieldsViaPlannerApp(key, { appId, appSlug, projectId, itemId, updates }, request = plannerGithubRequest, now = Date.now()) {
+export async function updateProject1FieldsViaPlannerApp(key, { appId = plannerBrokerConfig.appId, appSlug = plannerBrokerConfig.appSlug, projectId, itemId, updates }, request = plannerGithubRequest, now = Date.now()) {
   if (!projectId || !itemId || !Array.isArray(updates) || updates.length === 0)
     deny('Valid projectId, itemId, and non-empty updates are required.');
-  let token;
-  let failure;
-  let updatedCount = 0;
-  try {
-    const minted = await mintPlannerToken(key, { appId, appSlug, level: 'write' }, request, now);
-    token = minted.token;
+  return withRevokedPlannerToken(key, { appId, appSlug, permissions: { organization_projects: 'write' } }, request, now, async token => {
+    let updatedCount = 0;
     for (const u of updates) {
       if (!u?.fieldId || !u?.optionId) deny('Each update requires fieldId and optionId.');
       const res = await request('POST', '/graphql', token, {
@@ -166,15 +197,31 @@ export async function updateProject1FieldsViaPlannerApp(key, { appId, appSlug, p
       }
       updatedCount += 1;
     }
-  } catch (err) {
-    failure = err instanceof BrokerError ? err : new BrokerError(err?.message ?? 'Planner Project #1 mutation failed.');
-  } finally {
-    if (token) {
-      try { await revokeToken(token, request); }
-      catch { failure = new BrokerError('Planner token revocation failed; treat token as live until expiry.'); }
-      token = undefined;
+    return { updatedCount, tokenRevoked: true, authSource: 'planner_app_broker' };
+  });
+}
+
+/**
+ * Posts one idempotent Planner routing/clarification comment on a pinned repository issue via Planner App (`issues: write`).
+ * Checks existing issue comments first so repeated polls/restarts never post duplicates.
+ */
+export async function postPlannerCommentViaApp(key, { appId = plannerBrokerConfig.appId, appSlug = plannerBrokerConfig.appSlug, issueNumber, idempotencyKey, body }, request = plannerGithubRequest, now = Date.now()) {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) deny('Valid issueNumber required.');
+  if (typeof idempotencyKey !== 'string' || !/^[A-Za-z0-9:._-]{4,80}$/.test(idempotencyKey))
+    deny('Valid alphanumeric idempotencyKey required.');
+  if (typeof body !== 'string' || body.trim().length < 5 || body.length > 4000)
+    deny('Comment body must be 5..4000 characters.');
+  const marker = `<!-- pma-reconcile-idempotency:${idempotencyKey} -->`;
+  const stampedBody = body.includes(marker) ? body : `${body.trim()}\n\n${marker}`;
+
+  return withRevokedPlannerToken(key, { appId, appSlug, permissions: { issues: 'write' } }, request, now, async token => {
+    const existing = await request('GET', `/repos/${plannerBrokerConfig.repo}/issues/${issueNumber}/comments?per_page=100`, token);
+    const dup = Array.isArray(existing) ? existing.find(c => typeof c?.body === 'string' && c.body.includes(marker)) : null;
+    if (dup) {
+      return { issueNumber, commentId: dup.id, replayed: true, tokenRevoked: true, authSource: 'planner_app_broker' };
     }
-  }
-  if (failure) throw failure;
-  return { updatedCount, tokenRevoked: true, authSource: 'planner_app_broker' };
+    const created = await request('POST', `/repos/${plannerBrokerConfig.repo}/issues/${issueNumber}/comments`, token, { body: stampedBody });
+    if (!Number.isSafeInteger(created?.id)) deny('Planner comment creation did not return comment ID.');
+    return { issueNumber, commentId: created.id, replayed: false, tokenRevoked: true, authSource: 'planner_app_broker' };
+  });
 }

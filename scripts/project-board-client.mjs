@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDispatchableDevelopmentIssue, project1Agents, project1Statuses, reconcileProjectItems } from './github-event-router.mjs';
-import { project1ReadQuery, project1UpdateMutation, readProject1ViaPlannerApp, updateProject1FieldsViaPlannerApp } from './planner-broker.mjs';
+import { project1ReadQuery, project1UpdateMutation, postPlannerCommentViaApp, readProject1ViaPlannerApp, updateProject1FieldsViaPlannerApp } from './planner-broker.mjs';
 
 export class ProjectBoardError extends Error {}
 function fail(reason) { throw new ProjectBoardError(reason); }
@@ -57,6 +57,7 @@ export function fetchGitHubOpenIssues(limit = 30, repoDir = process.cwd()) {
 
 function normalizeLiveProjectItems(proj) {
   const items = [];
+  const prItems = [];
   for (const node of proj?.items?.nodes ?? []) {
     if (!node?.content?.number) continue;
     const fields = {};
@@ -66,20 +67,26 @@ function normalizeLiveProjectItems(proj) {
     }
     const status = project1Statuses.includes(fields.Status) ? fields.Status : 'Backlog';
     const assignedAgent = project1Agents.includes(fields['Assigned Agent']) ? fields['Assigned Agent'] : null;
-    items.push({
+    const isPr = node.content.__typename === 'PullRequest' || typeof node.content.merged === 'boolean' || /\/pull\/\d+$/.test(String(node.content.url ?? ''));
+    const normalized = {
       projectItemId: node.id,
+      itemKind: isPr ? 'pull_request' : 'issue',
       issueNumber: node.content.number,
       title: node.content.title,
       url: node.content.url,
       githubState: node.content.state,
+      merged: isPr ? Boolean(node.content.merged) : undefined,
+      mergedAt: isPr ? (node.content.mergedAt ?? null) : undefined,
       status,
       priority: fields.Priority ?? 'P1',
       size: fields.Size ?? 'M',
       assignedAgent,
       dependsOn: []
-    });
+    };
+    if (isPr) prItems.push(normalized);
+    else items.push(normalized);
   }
-  return items;
+  return { items, prItems };
 }
 
 /**
@@ -94,6 +101,7 @@ function applySyncIntoBoardState(stateDir, boardFile, existing, opts, probe) {
     ? `Connected to GitHub Project #1 via ${authSource}`
     : `Synced from open GitHub issues (${probe.reason})`;
 
+  const existingPrItems = existing.prItems ?? {};
   if (probe.live) {
     boardMode = authSource === 'planner_app_broker' ? 'planner_app_project_v2' : 'live_github_project_v2';
     githubProject = {
@@ -101,10 +109,14 @@ function applySyncIntoBoardState(stateDir, boardFile, existing, opts, probe) {
       title: probe.project.title,
       fields: probe.project.fields?.nodes?.filter(f => f?.name) ?? []
     };
-    const liveItems = normalizeLiveProjectItems(probe.project);
+    const { items: liveItems, prItems: livePrItems } = normalizeLiveProjectItems(probe.project);
     for (const item of liveItems) {
       const prev = existing.items[String(item.issueNumber)] ?? {};
       existing.items[String(item.issueNumber)] = { ...prev, ...item };
+    }
+    for (const pr of livePrItems) {
+      const prev = existingPrItems[String(pr.issueNumber)] ?? {};
+      existingPrItems[String(pr.issueNumber)] = { ...prev, ...pr };
     }
   } else if (!opts.skipGitHub) {
     try {
@@ -151,7 +163,8 @@ function applySyncIntoBoardState(stateDir, boardFile, existing, opts, probe) {
     githubSyncNote: syncNote,
     githubProject,
     updatedAt: Date.now(),
-    items: existing.items
+    items: existing.items,
+    prItems: existingPrItems
   };
   writeAtomicJson(boardFile, state);
   return { ...state, reconciled, boardFile };
@@ -233,7 +246,25 @@ function prepareBoardUpdate(stateDir, issueNumber, patch = {}, opts = {}) {
     assignedAgent: null,
     dependsOn: []
   };
-  const updated = { ...prev, ...patch, issueNumber, updatedAt: Date.now() };
+  const prevStatus = prev.status;
+  const rejectedReturn = (prevStatus === 'QA & Security Review' || prevStatus === 'Awaiting Merging') &&
+    (patch.status === 'Ready' || patch.status === 'In Progress');
+  const nextDispatchEpoch = patch.dispatchEpoch ?? (
+    patch.status === 'Ready' && prevStatus !== 'Ready' ? Date.now() : prev.dispatchEpoch
+  );
+  const nextAssignedAgent = patch.assignedAgent !== undefined
+    ? patch.assignedAgent
+    : (rejectedReturn ? 'developer' : prev.assignedAgent);
+
+  const updated = {
+    ...prev,
+    ...patch,
+    assignedAgent: nextAssignedAgent,
+    ...(nextDispatchEpoch !== undefined ? { dispatchEpoch: nextDispatchEpoch } : {}),
+    ...(rejectedReturn ? { rejectionCount: (prev.rejectionCount ?? 0) + 1 } : {}),
+    issueNumber,
+    updatedAt: Date.now()
+  };
   state.items[key] = updated;
   reconcileProjectItems(Object.values(state.items));
 
@@ -341,6 +372,17 @@ export async function syncExecutionResultToBoard(stateDir, result, opts = {}) {
       authId: result.sec002Grant?.authId ?? null
     });
     commentPosted = true;
+  } else if (!opts.skipGitHub && opts.plannerApp?.keyPem && opts.plannerApp?.appId && result.issueNumber) {
+    const idempotencyKey = `sync-${result.issueNumber}-${status}-${String(result.commitSha ?? 'none').slice(0, 12)}`;
+    const body = `Automated board sync (#${result.issueNumber}): status **${status}**, assigned \`${assignedAgent}\`, tests: ${result.testSummary || 'n/a'}, SEC-002 grant: \`${result.sec002Grant?.authId ?? 'none'}\`.`;
+    const postRes = await postPlannerCommentViaApp(opts.plannerApp.keyPem, {
+      appId: opts.plannerApp.appId,
+      appSlug: opts.plannerApp.appSlug,
+      issueNumber: result.issueNumber,
+      idempotencyKey,
+      body
+    }, opts.plannerApp.request);
+    commentPosted = !postRes.replayed;
   }
   return { ...moved, commentPosted };
 }

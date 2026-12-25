@@ -4,7 +4,8 @@ import { defineQuery, defineSignal, proxyActivities, setHandler } from '@tempora
 
 const {
   executeCoordinatedIssueActivity,
-  syncBoardResultActivity
+  syncBoardResultActivity,
+  reconcileBatchActivity
 } = proxyActivities({
   startToCloseTimeout: '10 minutes',
   retry: {
@@ -55,5 +56,33 @@ export async function coordinatedIssueWorkflow(input) {
     testSummary: latestResult?.testSummary ?? '',
     sec002AuthId: latestResult?.sec002Grant?.authId ?? null,
     upstreamSynced: Boolean(boardSync?.upstreamSynced)
+  };
+}
+
+/**
+ * Temporal workflow orchestrating bounded SEC-002-gated Project #1 pilot/batch reconciliation (#54).
+ */
+export async function boardReconciliationWorkflow(input) {
+  let phase = 'starting_reconciliation';
+  let outcome = null;
+
+  setHandler(getMilestoneStateQuery, () => ({
+    batchId: input.batchId,
+    phase,
+    processedCount: outcome?.processedCount ?? 0,
+    mode: outcome?.mode ?? null
+  }));
+  setHandler(refreshStateSignal, () => {});
+
+  phase = 'reconciling_batch';
+  outcome = await reconcileBatchActivity(input);
+  phase = 'reconciliation_complete';
+  return {
+    batchId: input.batchId,
+    phase,
+    mode: outcome.mode,
+    authSource: outcome.authSource ?? null,
+    processedCount: outcome.processedCount ?? 0,
+    results: outcome.results ?? []
   };
 }

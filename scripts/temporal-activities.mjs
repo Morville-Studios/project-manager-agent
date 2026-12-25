@@ -1,4 +1,5 @@
 // Temporal Activity implementations invoked by the @temporalio/worker polling loop (#54, #10).
+import { executeReconciliationBatch } from './board-reconcile.mjs';
 import { isDispatchableDevelopmentIssue } from './github-event-router.mjs';
 import { runCoordinatedMilestone } from './pm-coordinator.mjs';
 import { syncExecutionResultToBoard } from './project-board-client.mjs';
@@ -36,6 +37,16 @@ export function createTemporalActivities(defaults = {}) {
         allowTemporaryGhCli: defaults.allowTemporaryGhCli,
         skipGitHub: defaults.skipGitHub,
         commentPoster: defaults.commentPoster
+      });
+    },
+
+    async reconcileBatchActivity(input) {
+      return await executeReconciliationBatch({
+        ...input,
+        dbPath: input.dbPath ?? defaults.reconcileDbPath,
+        authDbPath: input.authDbPath ?? defaults.authDbPath,
+        plannerApp: defaults.plannerApp ?? input.plannerApp,
+        project: defaults.project ?? input.project
       });
     }
   };
