@@ -1,15 +1,18 @@
 // Unified AI-BOX Project Manager & Orchestrator Runtime (#54, #56, #48, #39, #37).
 // Connects GitHub event ingestion + Project #1 DAG planning + local Ollama multi-role
 // isolated execution + real npm test + SEC-002 passkey grant creation in one durable loop.
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ingestIssueEvents, isDispatchableDevelopmentIssue, reconcileProjectItems } from './github-event-router.mjs';
+import { isAutonomousExecutionHalted } from './governance-gates.mjs';
 import { applyBoundedWorkspaceEdits, createIsolatedWorkspace, destroyIsolatedWorkspace, runIsolatedTests } from './isolated-workspace.mjs';
 import { roleSchemas, runRoleInference, selectInstalledQwenModel } from './local-model-runner.mjs';
 import { runLocalMilestoneCoordination } from './local-orchestrator.mjs';
+import { recordReviewFinding } from './review-audit-store.mjs';
 import { computeActionHash, consumeAuthorization, getAuthorization, proposeAuthorization } from './sec002-auth-core.mjs';
 import { moveBoardItem } from './project-board-client.mjs';
 import { signalWorkflowRecord, startWorkflowRecord, temporalHealth, terminateWorkflowRecord } from './temporal-runtime.mjs';
@@ -111,9 +114,36 @@ export async function runCoordinatedMilestone(opts) {
   const routerStateFile = join(stateDir, `router-issue-${issueNumber}.json`);
   const orchStateFile = join(stateDir, `milestone-issue-${issueNumber}.json`);
   const authDbPath = opts.authDbPath ?? join(stateDir, 'sec002-auth.sqlite');
+  const reviewDbPath = opts.reviewDbPath ?? join(stateDir, 'review-audit.sqlite');
+  const containmentDbPath = opts.containmentDbPath ?? join(stateDir, 'containment.sqlite');
+
+  if (existsSync(containmentDbPath) && isAutonomousExecutionHalted(containmentDbPath)) {
+    fail('Autonomous execution is halted by SEC-001 security containment; owner SEC-002 restoration required.');
+  }
 
   // 1. Ingest issue & comments durably with cursor tracking and untrusted framing (#48)
-  const snapshot = opts.ticketSnapshot ?? fetchIssueSnapshotViaGh(issueNumber, repoDir);
+  let snapshot = opts.ticketSnapshot;
+  if (!snapshot) {
+    const localTicketPath = join(stateDir, 'tickets', `issue-${issueNumber}.json`);
+    if (existsSync(localTicketPath)) {
+      snapshot = JSON.parse(readFileSync(localTicketPath, 'utf8'));
+    } else {
+      try {
+        snapshot = fetchIssueSnapshotViaGh(issueNumber, repoDir);
+      } catch (err) {
+        const boardFile = join(stateDir, 'board-state.json');
+        const boardItem = existsSync(boardFile) ? JSON.parse(readFileSync(boardFile, 'utf8'))?.items?.[String(issueNumber)] : null;
+        if (boardItem?.title) {
+          snapshot = {
+            issue: { number: issueNumber, title: boardItem.title, body: boardItem.objective ?? boardItem.title },
+            comments: []
+          };
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
   const ingestion = ingestIssueEvents(routerStateFile, {
     issueNumber,
     comments: snapshot.comments ?? []
@@ -272,7 +302,16 @@ export async function runCoordinatedMilestone(opts) {
       qa: async ({ taskId, commitSha, diff, evidence: devEv, testsPassed, testOutputTail }) => {
         notifyBoard({ status: 'QA & Security Review', assignedAgent: 'qa' });
         if (testsPassed === false) {
-          return { verdict: 'FAIL', findings: `Isolated tests failed: ${String(testOutputTail).slice(-700)}` };
+          const failMsg = `Isolated tests failed: ${String(testOutputTail).slice(-700)}`;
+          recordReviewFinding(reviewDbPath, {
+            issueNumber,
+            taskId,
+            commitSha,
+            reviewerRole: 'qa',
+            verdict: 'FAIL',
+            findings: failMsg
+          });
+          return { verdict: 'FAIL', findings: failMsg };
         }
         const meta = taskMeta[taskId] ?? { title: taskId, targetFile: '', instruction: spec.title };
         const qa = await runRoleInference({
@@ -282,6 +321,14 @@ export async function runCoordinatedMilestone(opts) {
           schema: roleSchemas.review,
           systemPrompt: 'You are the independent QA reviewer. Verify that the diff fulfills the bounded task objective and isolated test evidence passed cleanly. Approve PASS unless functional gaps for that task or failing tests appear.',
           userPayload: { taskId, title: meta.title, instruction: meta.instruction, commitSha, testEvidence: devEv, diff: String(diff ?? '').slice(0, 4000) }
+        });
+        recordReviewFinding(reviewDbPath, {
+          issueNumber,
+          taskId,
+          commitSha,
+          reviewerRole: 'qa',
+          verdict: qa.output.verdict,
+          findings: qa.output.findings
         });
         return { verdict: qa.output.verdict, findings: qa.output.findings };
       },
@@ -295,20 +342,35 @@ export async function runCoordinatedMilestone(opts) {
           systemPrompt: 'You are the independent Security reviewer. Inspect diff for secret leaks, unsafe path writes, privilege escalation, or security-control weakening. Never grant owner approvals.',
           userPayload: { taskId, commitSha, diff: String(diff ?? '').slice(0, 4000) }
         });
+        recordReviewFinding(reviewDbPath, {
+          issueNumber,
+          taskId,
+          commitSha,
+          reviewerRole: 'security',
+          verdict: sec.output.verdict,
+          findings: sec.output.findings,
+          blockingSecurity: Boolean(sec.output.securityEscalation)
+        });
         return { verdict: sec.output.verdict, findings: sec.output.findings, securityEscalation: sec.output.securityEscalation };
       }
     }, { pauseAfterTasks: opts.pauseAfterTasks });
 
     // 5. Capture reproducible patch artifact and propose SEC-002 grant if verified
     const patchPath = capturePatchArtifact(ws.workspaceDir, stateDir, issueNumber, ws.baseSha, latestCommitSha);
+    const patchDigest = patchPath && existsSync(patchPath)
+      ? createHash('sha256').update(readFileSync(patchPath)).digest('hex')
+      : null;
+    const repoSlug = opts.repoSlug ?? 'Morville-Studios/project-manager-agent';
     let sec002Grant = null;
     if (evidence.status === 'ready_for_chief_review') {
       const action = {
         operation: 'submit_coordinated_milestone',
+        repo: repoSlug,
         issueNumber,
         milestoneId: evidence.milestoneId,
         baseSha: ws.baseSha,
         commitSha: latestCommitSha,
+        patchDigest,
         changedFiles: Object.values(changedByTask).flat(),
         testsPassed: true,
         tasksVerified: evidence.tasksVerified
@@ -324,12 +386,14 @@ export async function runCoordinatedMilestone(opts) {
         evidence,
         baseSha: ws.baseSha,
         commitSha: latestCommitSha,
+        patchDigest,
         changedFiles: action.changedFiles,
+        testSummary: lastTestSummary,
         projectPlan,
         patchPath,
         temporalWorkflow,
         ingestion: { acceptedCount: ingestion.acceptedInstructions.length, cursor: ingestion.cursor },
-        sec002Grant: { authId: sec002Grant.authId, actionHash: sec002Grant.actionHash, expiresAt: sec002Grant.expiresAt }
+        sec002Grant: { authId: sec002Grant.authId, actionHash: sec002Grant.actionHash, expiresAt: sec002Grant.expiresAt, action }
       }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
       notifyBoard({
         status: 'Awaiting Merging',
@@ -437,6 +501,8 @@ export function deliverApprovedPatch({
   patchPath,
   targetRepoDir,
   stateDir,
+  expectedOperation = 'submit_coordinated_milestone',
+  expectedRepo = 'Morville-Studios/project-manager-agent',
   branchName,
   verifyTests = false,
   pushBranch = false,
@@ -448,7 +514,25 @@ export function deliverApprovedPatch({
 }) {
   if (!patchPath || !existsSync(patchPath)) fail('Verified patchPath is required for delivery.');
   if (!targetRepoDir || !existsSync(targetRepoDir)) fail('Valid targetRepoDir is required.');
+  if (action?.operation !== expectedOperation) fail(`Unexpected SEC-002 operation '${action?.operation}', expected '${expectedOperation}'.`);
+  if (action?.repo && expectedRepo && action.repo !== expectedRepo) fail(`Repo mismatch '${action.repo}' !== '${expectedRepo}'.`);
+
+  const patchBytes = readFileSync(resolve(patchPath));
+  const actualPatchDigest = createHash('sha256').update(patchBytes).digest('hex');
+  if (action?.patchDigest && actualPatchDigest !== action.patchDigest) {
+    fail('Patch digest mismatch against SEC-002 approved payload.');
+  }
+  if (action?.commitSha && !patchBytes.toString('utf8').includes(String(action.commitSha).slice(0, 12))) {
+    fail('Patch artifact commit header does not match SEC-002 approved commitSha.');
+  }
+
   const consumed = consumeMilestoneGrant({ authDbPath, authId, action, callerId });
+  if (consumed.scope?.patchDigest && consumed.scope.patchDigest !== actualPatchDigest) {
+    fail('Consumed grant patchDigest does not match patch file.');
+  }
+  if (consumed.scope?.repo && expectedRepo && consumed.scope.repo !== expectedRepo) {
+    fail('Consumed grant repository does not match expected delivery repository.');
+  }
 
   if (branchName) {
     execFileSync('git', ['checkout', '-B', branchName], { cwd: targetRepoDir, encoding: 'utf8', timeout: 15_000 });

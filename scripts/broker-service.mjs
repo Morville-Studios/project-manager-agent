@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { BrokerError, verifyDeveloperInstallation } from './credential-broker.mjs';
 import { liveCommentGateConfig, postAssignedComment, readAssignedDiscussion, recoverGate43AfterHttp403, recoverLeaseAndRetryExhausted43, summarizeBrokerStateText } from './communication-broker.mjs';
 import { readDeveloperTicket, reportDeveloperInstruction, trustedArchitectIdentity } from './developer-comm.mjs';
+import { plannerBrokerConfig, readProject1ViaPlannerApp } from './planner-broker.mjs';
 
 function assertCleanEnvironment() {
   for (const name of ['NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
@@ -54,10 +55,10 @@ function checkIdentity() {
   if (readable) throw new Error('Host key readable.');
 }
 
-function readCredential() {
+function readCredential(credName = 'developer-app-key') {
   const dir = process.env.CREDENTIALS_DIRECTORY;
   if (!dir?.startsWith('/run/credentials/') || !lstatSync(dir).isDirectory()) throw new Error('Service credentials required.');
-  const path = join(dir, 'developer-app-key');
+  const path = join(dir, credName);
   const info = lstatSync(path);
   if (!info.isFile() || info.size < 1 || info.size > 16384) throw new Error('Invalid credential file.');
   return readFileSync(path);
@@ -216,6 +217,7 @@ async function main() {
   const [mode, port, ...extra] = process.argv.slice(2);
   if (extra.length ||
       (mode !== '--self-test' && mode !== '--self-test-comm' && mode !== '--verify-read-only' &&
+       mode !== '--verify-planner-read-only' &&
        mode !== '--verify-comment' && mode !== '--recover-comment-43' && mode !== '--recover-lease-43' &&
        mode !== '--ticket-comm' && mode !== '--inspect-state') ||
       (mode !== '--self-test' && port !== undefined))
@@ -233,7 +235,7 @@ async function main() {
     console.log('PASS: Categorical broker state summary: ' + JSON.stringify(summary));
     return;
   }
-  const key = readCredential();
+  const key = readCredential(mode === '--verify-planner-read-only' ? 'planner-app-key' : 'developer-app-key');
   try {
     if (mode === '--self-test') {
       if (!key.equals(Buffer.from(dummy))) throw new Error('Wrong dummy credential.');
@@ -248,6 +250,13 @@ async function main() {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real verification cannot use dummy credential.');
       const receipt = await verifyDeveloperInstallation(key);
       console.log('PASS: Developer App read-only verification; sanitized receipt: ' + JSON.stringify(receipt));
+    } else if (mode === '--verify-planner-read-only') {
+      if (key.equals(Buffer.from(dummy))) throw new Error('Real Planner verification cannot use dummy credential.');
+      const res = await readProject1ViaPlannerApp(key, {
+        appId: plannerBrokerConfig.appId,
+        appSlug: plannerBrokerConfig.appSlug
+      });
+      console.log('PASS: Planner App Project #1 read-only verification; sanitized count: ' + (res.project?.items?.nodes?.length ?? 0));
     } else if (mode === '--recover-comment-43') {
       if (key.equals(Buffer.from(dummy))) throw new Error('Real recovery cannot use dummy credential.');
       const stateFile = resolveProtectedStateFile(mode);

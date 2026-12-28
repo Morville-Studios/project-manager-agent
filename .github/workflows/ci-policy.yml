@@ -1,0 +1,50 @@
+name: CI & Deterministic Governance Policy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-policy-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-tests-and-policy:
+    name: Automated Tests, Shell Syntax & PR Traceability (GOV-005 / GOV-006)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies deterministically
+        run: npm ci
+
+      - name: Verify shell script syntax
+        run: |
+          bash -n scripts/broker-check.sh
+          bash -n scripts/broker-deploy.sh
+
+      - name: Run automated unit & security isolation tests
+        run: npm test
+
+      - name: Enforce PR traceability, hygiene & protected-path classification (GOV-005 / GOV-006 / #18)
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PMA_PR_TITLE: ${{ github.event.pull_request.title }}
+          PMA_PR_BODY: ${{ github.event.pull_request.body }}
+          PMA_BASE_REF: origin/${{ github.event.pull_request.base.ref }}
+        run: node scripts/policy-check.mjs

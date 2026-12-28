@@ -96,11 +96,31 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
       })
     });
     assert.equal(batchRes.status, 202);
+    let batchRun = null;
     for (let i = 0; i < 40; i++) {
       const rData = await (await fetch(baseUrl + '/api/runs')).json();
-      if (rData.runs[0] && rData.runs[0].state !== 'running') break;
+      batchRun = rData.runs[0];
+      if (batchRun && batchRun.state !== 'running') break;
       await new Promise(r => setTimeout(r, 50));
     }
+    assert.equal(batchRun?.state, 'ready_for_chief_review');
+
+    // Verify creating a planned SDLC ticket, reconciliation endpoint, review store, and containment status
+    const createRes = await fetch(baseUrl + '/api/board/create', {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Planned Local Ticket', objective: 'Add dash-demo.md', priority: 'P0', status: 'Backlog' })
+    });
+    assert.equal(createRes.status, 201);
+    const createdTicket = await createRes.json();
+    assert.ok(createdTicket.item.issueNumber >= 1000);
+
+    const reconcileRes = await fetch(baseUrl + '/api/reconcile/apply-local', {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    assert.equal(reconcileRes.status, 200);
 
     // 3. Trigger async SDLC pipeline run on issue #55 and wait for ready_for_chief_review
     const startRes = await fetch(baseUrl + '/api/runs/start', {
@@ -162,6 +182,12 @@ test('SDLC Command Center serves 8-column Kanban board, executes live mock pipel
 
     const boardFinal = await (await fetch(baseUrl + '/api/board')).json();
     assert.equal(boardFinal.items['55'].status, 'Done');
+
+    const reviewsData = await (await fetch(baseUrl + '/api/reviews?issueNumber=55')).json();
+    assert.ok(reviewsData.findings.length >= 2);
+    const containmentData = await (await fetch(baseUrl + '/api/containment')).json();
+    assert.equal(containmentData.autonomousHalted, false);
+    assert.equal(containmentData.protectedOwner.userId, 8624038);
   } finally {
     await srv.close();
     await new Promise(r => ollama.close(() => r()));
