@@ -1,113 +1,90 @@
-# Project Manager Agent
+# Project Manager Agent (AI-BOX Automated SDLC Orchestrator)
 
-A GitHub-first, security-focused proof of concept for human-directed AI project orchestration. The project explores how an AI architect can turn approved requirements into structured work, while locally hosted agents carry out that work within explicit authorization, resource, and cost boundaries.
+A GitHub-first, security-enforced local AI Software Development Lifecycle (SDLC) orchestration platform built for **AI-BOX**. An external AI or human lead architect defines requirements and sprint backlog items in GitHub Organization Project #1, while locally hosted Temporal workflows and loopback Ollama (`Qwen`) role workers decompose, implement in disposable workspaces, test, review (`QA` + `Security`), and stage cryptographically bound `SEC-002` WebAuthn passkey deliveries—with zero paid cloud fallback.
 
-**Status:** Design and bootstrap. The controls and workflows described below are intended requirements, not claims that they have already been implemented or verified.
+**Verification Status:** Local end-to-end orchestration, Temporal SDK Worker & Ready-queue auto-polling, isolated git execution, multi-role local `Qwen` inference, `SEC-002` WebAuthn passkeys, `SEC-001` containment gate, `GOV-002` clean-PR merge gate, `GOV-003`/`GOV-007` revision-bound review audit store, `GOV-005`/`GOV-006` deterministic CI policy, and `morville-agent-developer` TPM2 broker (`#31`, `#43`) are implemented and test-verified. Live remote Project #1 mutations via `morville-agent-planner` (`6262730`) and live GitHub App keys for `qa`, `security`, and `integrator` remain owner-provisioned gates.
 
-## Objectives
+---
 
-- Use GitHub as the authoritative record for requirements, architectural decisions, issues, priorities, sprint scope, pull requests, and work status.
-- Keep human and AI collaboration on architecture and planning separate from implementation and execution.
-- Prefer existing GitHub capabilities before building custom orchestration.
-- Extend GitHub with self-hosted Temporal only where durable coordination, retries, waiting, scheduling, or other execution logic is needed.
-- Execute AI workloads locally by default and avoid metered external services unless separately and explicitly authorized.
-- Demonstrate a reusable architecture that can later be applied to private projects without assuming that public- and private-repository features are identical.
-- Treat security and least privilege as fundamental requirements from the beginning.
+## Architecture & End-to-End SDLC Flow
 
-## Responsibilities
+```text
+GitHub Org Project #1 (8 Columns) / Ticket Planning
+        │
+        ▼  (Continuous Ready-Queue Watcher + SQLite WAL Deduplication)
+Self-Hosted Temporal Server (:7233 gRPC / :7243 HTTP / :8233 Web UI)
+        │  @temporalio/worker (coordinatedIssueWorkflow & boardReconciliationWorkflow)
+        ▼
+Local AI-BOX Multi-Role Pipeline (Loopback Ollama 127.0.0.1:11434 · Qwen 27B)
+  1. local_architect ──► Decomposes untrusted ticket into bounded tasks
+  2. developer       ──► Edits inside disposable git clone (protected paths blocked)
+  3. isolated tests  ──► Runs real `npm test` inside disposable clone
+  4. qa (6264356)    ──► Independent revision-bound functional audit ( corrective retry on FAIL )
+  5. security (6264385)► Independent revision-bound security audit (review-audit.sqlite)
+        │
+        ▼  (Generates reproducible `git format-patch` + SHA-256 patchDigest)
+SEC-002 WebAuthn Passkey Gate (:8787 Command Center UI)
+  ──► Owner approves exact canonical actionHash (repo, issue, commitSha, patchDigest, operation)
+  ──► Atomic single-use SQLite WAL consumption -> branch/PR delivery & GOV-002 squash merge gate
+```
 
-| Role | Responsibility | Authority boundary |
+---
+
+## Quickstart on AI-BOX
+
+### 1. Preflight & Diagnostics
+```bash
+npm ci
+npm run setup:check
+npm test
+npm run policy:check
+```
+
+### 2. Launch the Full Automated SDLC Command Center (`http://localhost:8787`)
+```bash
+npm start
+```
+`npm start` (`scripts/pm-dashboard.mjs`) automatically:
+- Starts or connects to the local self-hosted Temporal Server container (`127.0.0.1:7233`, Web UI at `http://127.0.0.1:8233`).
+- Launches the embedded `@temporalio/worker` (`taskQueue: pma-coord`) connected to loopback Ollama (`127.0.0.1:11434`).
+- Enables the continuous **Ready-Queue Auto-Poller** (every 15s + instant trigger when any card moves into `Ready`), backed by SQLite WAL deduplication (`temporal-dispatch.sqlite`) and strict exclusion of umbrella milestones `#54` and `#56`.
+- Serves the unified **8-Column Kanban Board**, **Ticket Planner**, **Live Patch Diff Viewer**, **QA & Security Audit Store**, **SEC-001 Emergency Halt / Containment Monitor**, and **SEC-002 WebAuthn Passkey Enrollment & Approval UI** at `http://localhost:8787`.
+
+### 3. Key CLI Commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm start` | Start full SDLC Command Center (`:8787`), Temporal Docker runtime, Temporal SDK Worker, and Ready auto-poller |
+| `npm test` | Run all automated unit, broker isolation, governance, WebAuthn, Temporal, and E2E pipeline tests |
+| `npm run policy:check` | Deterministically validate Conventional Commits, issue traceability (`GOV-005`), public `AI-BOX` hygiene (`#18`), and protected paths |
+| `npm run reconcile:plan` | Run automated Project #1 card separation & `local_architect` reconciliation (`scripts/board-reconcile.mjs`) |
+| `npm run temporal:up` / `temporal:status` | Start or inspect the local Temporal Server container (`127.0.0.1:7233` / `:7243` / `:8233`) |
+| `npm run temporal:worker` / `temporal:poll` | Run standalone `@temporalio/worker` or single Ready-queue dispatch poll |
+| `npm run coordinator:run -- --issue <N>` | Execute one coordinated `Architect -> Dev -> Test -> QA -> Security -> SEC-002` run from CLI |
+| `npm run coordinator:daemon` | Run bounded single-instance background polling daemon (`scripts/pm-daemon.mjs`) |
+| `npm run setup:broker-check` | Run automated unprivileged credential broker isolation checks |
+| `npm run setup:broker-deploy` | Owner-operated `systemd` root-owned dummy deployment & network-denial verification (`SEC-003`) |
+| `npm run setup:broker-planner` | Owner-operated `systemd` TPM2 provisioning & read-only Project #1 check for `morville-agent-planner` (`6262730`) |
+| `npm run setup:broker-ticket` | Owner-operated assigned-ticket developer communication via `morville-agent-developer` (`6264319`) |
+
+---
+
+## Security & Governance Controls
+
+| Control / Decision | Implementation | Enforcement Boundary |
 | --- | --- | --- |
-| Human owner | Clarify requirements, approve decisions and sprint scope, authorize sensitive operations, and provide final oversight | Independently authenticated approval |
-| AI architect / project manager | Brainstorm with the owner, identify ambiguity and conflicts, propose architecture, document decisions, break down issues, and prepare sprints | Propose and organize work; cannot independently authorize execution or bypass protections |
-| GitHub | Maintain the authoritative planning, change-control, review, and audit records | Repository and project permissions, protected branches and required checks |
-| Local execution orchestrator | Observe approved work, coordinate dependencies, scheduling, retries, resource limits, and status reporting | Execute only authorized, immutable scopes |
-| Local AI worker roles | Implement, review, test, and investigate work using appropriately scoped instructions and isolated tools | No unrestricted shell, repository administration, secret access, or self-approval |
+| **Threat Model (`T01`–`T12`)** | [docs/security/threat-model.md](docs/security/threat-model.md) | All issues, PRs, comments, board statuses, and LLM outputs are untrusted data, never authority |
+| **`SEC-001` Contributor Containment** | [scripts/governance-gates.mjs](scripts/governance-gates.mjs) | Immutable owner immunity (`adonisv79` / ID `8624038`), spoof detection, AI suspicions flag PRs only, emergency system halt on suspected owner compromise |
+| **`SEC-002` Passkey Action Binding** | [scripts/sec002-auth-core.mjs](scripts/sec002-auth-core.mjs), [scripts/sec002-auth-server.mjs](scripts/sec002-auth-server.mjs) | Self-hosted WebAuthn (`ES256`/`EdDSA`, `UV=1`, `signCount`), SHA-256 `actionHash` + `patchDigest`, atomic single-use SQLite consumption |
+| **`SEC-003` Credential Isolation** | [scripts/credential-broker.mjs](scripts/credential-broker.mjs), [scripts/broker-deploy.sh](scripts/broker-deploy.sh) | `systemd-creds` (`host+tpm2`), `DynamicUser=yes`, `IPAddressAllow` pinned to GitHub API IPs, mandatory token revocation |
+| **`GOV-002` Clean-PR Merge Gate** | [scripts/governance-gates.mjs](scripts/governance-gates.mjs) | Squash-only (`morville-agent-integrator`, `6264417`), requires exact-`headSha` CI + policy + QA (`6264356`) + Security (`6264385`) + active `SEC-002` grant |
+| **`GOV-003` & `GOV-007` 5-App Separation** | [scripts/review-audit-store.mjs](scripts/review-audit-store.mjs) | Distinct App IDs (`6262730`, `6264319`, `6264356`, `6264385`, `6264417`), secret redaction, cross-role impersonation blocked, append-only retest history |
+| **`GOV-005` & `GOV-006` Hybrid CI** | [scripts/policy-check.mjs](scripts/policy-check.mjs), [.github/workflows/ci-policy.yml](.github/workflows/ci-policy.yml) | Enforces Conventional Commits, existing `#N` reference, ban on auto-closing keywords, and protected-path owner review flags |
+| **`GOV-008` & `GOV-009` Board & Team Coord** | [scripts/planner-broker.mjs](scripts/planner-broker.mjs), [scripts/board-reconcile.mjs](scripts/board-reconcile.mjs), [scripts/pm-coordinator.mjs](scripts/pm-coordinator.mjs) | Separates PR cards from issue milestones, refuses owner `gh` CLI mutation fallbacks on reconciliation, excludes `#54`/`#56` from coding dispatch |
 
-Agent roles are logical responsibilities, not a requirement to run a separate model or GPU process for each role.
+---
 
-## Proposed operating model
+## Cost & Resource Policy
 
-1. The owner and AI architect discuss requirements and unresolved decisions.
-2. The architect asks questions whenever an instruction is materially vague, incomplete, or contradictory. It must not silently infer intent or treat a suggestion as an agreed requirement.
-3. Agreed requirements and acceptance criteria are captured in GitHub. Issues are decomposed, prioritized, and associated with a proposed sprint.
-4. Before a sprint becomes executable, the owner approves its precise scope through a separate, authenticated authorization mechanism. A chat message, issue comment, project label, or calendar date alone is not sufficient authorization.
-5. The local orchestrator detects the approved sprint, verifies the immutable approved scope, and queues its tickets in dependency order.
-6. Local workers implement each ticket on an isolated branch or working copy, run appropriate tests and checks, and submit pull requests. Progress and blockers are reported to GitHub.
-7. Required checks and authorized human review govern merging. Agents cannot grant themselves approval, alter security policies, or bypass required protections.
-8. Scope changes require renewed authorization before additional execution. Failed or blocked work escalates instead of silently expanding its scope.
-
-## Security requirements
-
-- Treat prompts, issue content, comments, pull requests, and external documents as untrusted input, not authority. Defend against prompt injection and untrusted repository contributions.
-- Separate identity verification from the text of instructions. Use phishing-resistant authentication where practicable and require explicit, independently verified approval for privileged actions. The exact device-binding and per-action approval mechanism remains a design decision.
-- Scope automation identities to the minimum repositories and permissions needed; prefer narrowly scoped, short-lived GitHub App installation tokens over personal administrator credentials where applicable.
-- Protect the default branch with enforced pull-request reviews and required checks where supported. Prevent direct pushes, force pushes, and unintended bypass; do not allow agents to approve their own changes or edit protection settings.
-- The initial repository bootstrap is a one-time exception. Thereafter all source and documentation changes must be proposed through pull requests.
-- For this public proof of concept, use only non-sensitive example data. Never publish credentials, actual private project requirements, confidential operational details, or secrets in GitHub or workflow logs.
-- Do not run untrusted public-repository PR code directly on a persistent local machine or with privileged credentials. Prefer disposable, isolated execution environments, trusted workflow definitions, minimal token permissions and restricted network access.
-- Require bounded execution time, retries, concurrency, resource use, and job scope. Support a stop mechanism and audit authorization, inputs, resulting changes, and job outcomes.
-- Fail closed when authorization, scope, identity, isolation, or validation cannot be established.
-
-## Cost and resource policy
-
-GitHub Issues, Projects, pull requests and available native workflow automation are the starting point. Standard GitHub-hosted Actions runners for public repositories are preferred for appropriate untrusted CI checks. Features and billing for private repositories differ and must be verified before migration.
-
-Use self-hosted Temporal to orchestrate local execution only when GitHub's existing functionality is insufficient. The planned reference AI runtime is Ollama with a suitable local model, initially evaluating Qwen. The design should allow alternative models and runtimes.
-
-- Begin with a single active model inference at a time and keep the selected model loaded across compatible jobs where memory permits.
-- Separate logical agent instructions and contexts without repeatedly loading a new model for each role.
-- Permit parallel inference only after measuring memory usage, throughput, stability and output quality on the execution host. Independent non-AI jobs may run concurrently only within resource limits.
-- Never automatically switch to paid cloud inference or enable chargeable services. Treat any such change as an explicit approval decision.
-- Establish enforceable spending limits where available and avoid relying on notification-only budgets.
-
-## Open design decisions
-
-The following require clarification and approval before implementation:
-
-- The exact human identity, trusted-device registration, recovery and per-action approval design.
-- How an approved sprint scope is represented, signed or otherwise authenticated, versioned, and revoked.
-- How GitHub Projects, issue relationships and milestones or iterations are mapped to the sprint lifecycle.
-- The GitHub App permission matrix, human-review model, branch rules and required status checks.
-- The local execution isolation design, including trust boundaries, credential broker, network restrictions and handling of untrusted contributions.
-- The worker API, durable workflow model, job recovery and idempotency strategy.
-- The local model benchmarks, memory limits, allowed concurrency, quality checks and retry limits.
-- The repository license and contribution policy.
-
-## Initial implementation sequence
-
-1. Bootstrap the project charter and configure change-control protections.
-2. Agree on the threat model, identity and approval requirements before enabling automation.
-3. Define the GitHub project structure, issue templates, sprint lifecycle, and approved work contract.
-4. Implement a read-only local synchronization proof of concept.
-5. Add authenticated sprint authorization and test rejection of unauthorized or altered work.
-6. Add isolated, bounded local execution with a sequential inference queue and dry-run capability.
-7. Add branch/PR submission, testing, review and status reporting under restricted identities.
-8. Demonstrate a complete sprint against a non-sensitive example project and validate the security and cost boundaries.
-
-Each stage is a proposal to be decomposed into reviewed issues and agreed sprint plans. No agent execution is authorized merely by this roadmap.
-
-## Documentation references
-
-- [GitHub Projects](https://docs.github.com/en/issues/planning-and-tracking-with-projects)
-- [GitHub branch protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches)
-- [GitHub Actions billing and usage](https://docs.github.com/en/actions/concepts/billing-and-usage)
-- [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
-- [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
-- [GitHub passkeys](https://docs.github.com/en/authentication/authenticating-with-a-passkey/about-passkeys)
-- [Self-hosted Temporal](https://docs.temporal.io/self-hosted-guide)
-- [Ollama](https://github.com/ollama/ollama)
-
-## Running the AI-BOX SDLC Command Center (`#54`)
-
-- Start Temporal Server (`127.0.0.1:7233` gRPC, `7243` HTTP, `8233` UI) + Command Center UI (`http://localhost:8787`):
-  - `npm start`
-- Run a single coordinated SDLC issue end-to-end (`local_architect` -> `developer` -> isolated `npm test` -> `qa` -> `security` -> `.patch` -> Temporal -> `SEC-002` grant):
-  - `npm run coordinator:run -- --issue 56`
-- Run continuous DAG polling daemon (`--once` or interval loop):
-  - `npm run coordinator:daemon -- --once`
-- Standalone `SEC-002` WebAuthn approval UI & Temporal Docker controls:
-  - `npm run auth:server`
-  - `npm run temporal:up` / `npm run temporal:status` / `npm run temporal:down`
-- Optional GitHub Project #1 live GraphQL sync (beyond open-issue fallback):
-  - `gh auth refresh -s project`
+- **Zero Paid Fallback (`T07`)**: `scripts/local-model-runner.mjs` enforces `http://127.0.0.1` / `localhost` Ollama endpoints only, verifies `!remote_host && !remote_model` via `/api/show`, checks running context via `/api/ps`, and fails closed rather than calling external paid APIs.
+- **Sequential Bounded Compute (`T06`)**: Tasks execute sequentially in disposable clones (`tmpdir()`) with strict timeouts, bounded retries (`maxAttempts: 3`), and deterministic cleanup.

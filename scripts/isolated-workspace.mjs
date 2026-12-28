@@ -17,6 +17,9 @@ const forbiddenPrefixes = [
   'scripts/broker-',
   'scripts/credential-',
   'scripts/sec002-',
+  'scripts/policy-check',
+  'scripts/governance-gates',
+  'scripts/review-audit-store',
   'scripts/local-orchestrator',
   'scripts/isolated-workspace',
   'scripts/local-model-runner'

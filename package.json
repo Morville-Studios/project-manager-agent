@@ -33,6 +33,7 @@
     "temporal:poll": "node scripts/temporal-dispatch.mjs poll-once",
     "setup:broker-state": "bash scripts/broker-deploy.sh --inspect-state",
     "setup:publish": "node scripts/setup.ts --publish",
+    "policy:check": "node scripts/policy-check.mjs",
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
