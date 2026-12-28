@@ -20,6 +20,7 @@ const forbiddenPrefixes = [
   'scripts/policy-check',
   'scripts/governance-gates',
   'scripts/review-audit-store',
+  'scripts/project-connection',
   'scripts/local-orchestrator',
   'scripts/isolated-workspace',
   'scripts/local-model-runner'

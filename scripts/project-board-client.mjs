@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDispatchableDevelopmentIssue, project1Agents, project1Statuses, reconcileProjectItems } from './github-event-router.mjs';
-import { project1ReadQuery, project1UpdateMutation, postPlannerCommentViaApp, readProject1ViaPlannerApp, updateProject1FieldsViaPlannerApp } from './planner-broker.mjs';
+import { project1ReadQuery, project1UpdateMutation, postPlannerCommentViaApp, readProject1ViaPlannerApp, updateProject1FieldsViaPlannerApp, userProjectReadQuery } from './planner-broker.mjs';
 
 export class ProjectBoardError extends Error {}
 function fail(reason) { throw new ProjectBoardError(reason); }
@@ -27,18 +27,30 @@ function writeAtomicJson(filePath, data) {
 /**
  * Checks whether `gh` has `project` / `read:project` scope to read Morville Studios Project #1.
  */
-export function probeGitHubProject1({ org = defaultOrg, projectNumber = defaultProjectNumber, repoDir = process.cwd(), allowTemporaryGhCli = true } = {}) {
+export function probeGitHubProject1({
+  org = defaultOrg,
+  owner,
+  ownerType = 'org',
+  projectNumber = defaultProjectNumber,
+  repoDir = process.cwd(),
+  allowTemporaryGhCli = true
+} = {}) {
   if (!allowTemporaryGhCli) return { live: false, reason: 'temporary_cli_disabled' };
+  const targetOwner = owner ?? org ?? defaultOrg;
+  const isUser = ownerType === 'user';
   try {
-    const raw = execFileSync('gh', ['api', 'graphql', '-f', `query=${project1ReadQuery}`, '-F', `org=${org}`, '-F', `num=${projectNumber}`], {
+    const ghArgs = isUser
+      ? ['api', 'graphql', '-f', `query=${userProjectReadQuery}`, '-F', `owner=${targetOwner}`, '-F', `num=${projectNumber}`]
+      : ['api', 'graphql', '-f', `query=${project1ReadQuery}`, '-F', `org=${targetOwner}`, '-F', `num=${projectNumber}`];
+    const raw = execFileSync('gh', ghArgs, {
       cwd: repoDir,
       encoding: 'utf8',
       timeout: 15_000,
       stdio: ['ignore', 'pipe', 'pipe']
     });
     const parsed = JSON.parse(raw);
-    const proj = parsed?.data?.organization?.projectV2;
-    if (!proj) return { live: false, reason: 'ProjectV2 not found or inaccessible.' };
+    const proj = isUser ? parsed?.data?.user?.projectV2 : parsed?.data?.organization?.projectV2;
+    if (!proj) return { live: false, reason: `ProjectV2 (${ownerType}:${targetOwner}#${projectNumber}) not found or inaccessible.` };
     return { live: true, project: proj, authSource: 'temporary_owner_cli' };
   } catch (error) {
     const msg = String(error?.stderr ?? error?.message ?? 'GraphQL query failed');
@@ -46,8 +58,12 @@ export function probeGitHubProject1({ org = defaultOrg, projectNumber = defaultP
   }
 }
 
-export function fetchGitHubOpenIssues(limit = 30, repoDir = process.cwd()) {
-  const raw = execFileSync('gh', ['issue', 'list', '--state', 'open', '--limit', String(limit), '--json', 'number,title,url,labels,updatedAt'], {
+export function fetchGitHubOpenIssues(limit = 30, repoDir = process.cwd(), repo = null) {
+  const args = ['issue', 'list', '--state', 'open', '--limit', String(limit), '--json', 'number,title,url,labels,updatedAt'];
+  if (repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    args.push('--repo', repo);
+  }
+  const raw = execFileSync('gh', args, {
     cwd: repoDir,
     encoding: 'utf8',
     timeout: 15_000
@@ -94,12 +110,18 @@ function normalizeLiveProjectItems(proj) {
  * (or live GraphQL Project #1 when token scope permits).
  */
 function applySyncIntoBoardState(stateDir, boardFile, existing, opts, probe) {
+  const targetOwner = opts.owner ?? opts.org ?? existing.projectConfig?.owner ?? defaultOrg;
+  const targetOwnerType = opts.ownerType ?? existing.projectConfig?.ownerType ?? 'org';
+  const targetProjNum = opts.projectNumber ?? existing.projectConfig?.projectNumber ?? defaultProjectNumber;
+  const targetRepo = opts.repo ?? existing.projectConfig?.repo ?? 'Morville-Studios/project-manager-agent';
+  const projLabel = `${targetOwnerType === 'user' ? 'users' : 'orgs'}/${targetOwner}/projects/${targetProjNum}`;
+
   let boardMode = 'local_synced_github';
   let githubProject = null;
   let authSource = probe.authSource ?? 'local_cache';
   let syncNote = probe.live
-    ? `Connected to GitHub Project #1 via ${authSource}`
-    : `Synced from open GitHub issues (${probe.reason})`;
+    ? `Connected to GitHub Project (${projLabel}) via ${authSource}`
+    : `Synced from open GitHub issues on ${targetRepo} (${probe.reason})`;
 
   const existingPrItems = existing.prItems ?? {};
   if (probe.live) {
@@ -120,7 +142,7 @@ function applySyncIntoBoardState(stateDir, boardFile, existing, opts, probe) {
     }
   } else if (!opts.skipGitHub) {
     try {
-      const issues = (opts.issueFetcher ?? fetchGitHubOpenIssues)(30, opts.repoDir);
+      const issues = (opts.issueFetcher ?? fetchGitHubOpenIssues)(30, opts.repoDir, targetRepo);
       for (const iss of issues) {
         const key = String(iss.number);
         const prev = existing.items[key];
@@ -161,6 +183,12 @@ function applySyncIntoBoardState(stateDir, boardFile, existing, opts, probe) {
     mode: boardMode,
     authSource,
     githubSyncNote: syncNote,
+    projectConfig: {
+      ownerType: targetOwnerType,
+      owner: targetOwner,
+      projectNumber: targetProjNum,
+      repo: targetRepo
+    },
     githubProject,
     updatedAt: Date.now(),
     items: existing.items,
@@ -201,7 +229,10 @@ export async function loadOrSyncBoardAsync(stateDir, opts = {}) {
       try {
         const res = await readProject1ViaPlannerApp(opts.plannerApp.keyPem, {
           appId: opts.plannerApp.appId,
-          appSlug: opts.plannerApp.appSlug
+          appSlug: opts.plannerApp.appSlug,
+          org: opts.owner ?? opts.org ?? defaultOrg,
+          ownerType: opts.ownerType ?? 'org',
+          projectNumber: opts.projectNumber ?? defaultProjectNumber
         }, opts.plannerApp.request);
         probe = { live: true, project: res.project, authSource: res.authSource };
       } catch (err) {
@@ -316,6 +347,8 @@ export async function moveBoardItemAsync(stateDir, issueNumber, patch = {}, opts
       await updateProject1FieldsViaPlannerApp(opts.plannerApp.keyPem, {
         appId: opts.plannerApp.appId,
         appSlug: opts.plannerApp.appSlug,
+        org: opts.owner ?? opts.org ?? state.projectConfig?.owner ?? defaultOrg,
+        ownerType: opts.ownerType ?? state.projectConfig?.ownerType ?? 'org',
         projectId: state.githubProject.id,
         itemId: updated.projectItemId,
         updates: resolvedUpdates
@@ -378,6 +411,9 @@ export async function syncExecutionResultToBoard(stateDir, result, opts = {}) {
     const postRes = await postPlannerCommentViaApp(opts.plannerApp.keyPem, {
       appId: opts.plannerApp.appId,
       appSlug: opts.plannerApp.appSlug,
+      org: opts.owner ?? opts.org ?? moved.item?.owner ?? defaultOrg,
+      ownerType: opts.ownerType ?? 'org',
+      repo: opts.repo ?? 'Morville-Studios/project-manager-agent',
       issueNumber: result.issueNumber,
       idempotencyKey,
       body

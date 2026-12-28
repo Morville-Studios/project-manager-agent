@@ -47,8 +47,8 @@ npm start
 `npm start` (`scripts/pm-dashboard.mjs`) automatically:
 - Starts or connects to the local self-hosted Temporal Server container (`127.0.0.1:7233`, Web UI at `http://127.0.0.1:8233`).
 - Launches the embedded `@temporalio/worker` (`taskQueue: pma-coord`) connected to loopback Ollama (`127.0.0.1:11434`).
-- Enables the continuous **Ready-Queue Auto-Poller** (every 15s + instant trigger when any card moves into `Ready`), backed by SQLite WAL deduplication (`temporal-dispatch.sqlite`) and strict exclusion of umbrella milestones `#54` and `#56`.
-- Serves the unified **8-Column Kanban Board**, **Ticket Planner**, **Live Patch Diff Viewer**, **QA & Security Audit Store**, **SEC-001 Emergency Halt / Containment Monitor**, and **SEC-002 WebAuthn Passkey Enrollment & Approval UI** at `http://localhost:8787`.
+- Registers a durable **`projectConnectionWorkflow`** inside Temporal (`pma-project-conn-<type>-<owner>-<number>`, [scripts/project-connection.mjs](scripts/project-connection.mjs)) that owns the synced GitHub Project connection (`orgs/<org>/projects/<N>` or `users/<user>/projects/<N>` + target `owner/repo` + local workspace), supports live Temporal Queries & Signals (`getProjectConnectionState`, `updateProjectConnection`, `triggerImmediateSync`, `pauseProjectConnection`), and continuously orchestrates `Ready` tasks from GitHub.
+- Serves the unified **GitHub Project Connection Configurator**, **8-Column Kanban Board**, **Ticket Planner**, **Live Patch Diff Viewer**, **QA & Security Audit Store**, **SEC-001 Emergency Halt / Containment Monitor**, and **SEC-002 WebAuthn Passkey Enrollment & Approval UI** at `http://localhost:8787`.
 
 ### 3. Key CLI Commands
 

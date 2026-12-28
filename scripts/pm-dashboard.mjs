@@ -13,6 +13,19 @@ import { createIsolatedWorkspace, destroyIsolatedWorkspace } from './isolated-wo
 import { deliverApprovedPatch, runBatchCoordinatedQueue, runCoordinatedMilestone } from './pm-coordinator.mjs';
 import { evaluatePrPolicy, runRepositoryPolicyCheck } from './policy-check.mjs';
 import { loadOrSyncBoardAsync, moveBoardItemAsync } from './project-board-client.mjs';
+import {
+  ensureDefaultProjectConnection,
+  getActiveProjectConnection,
+  listProjectConnections,
+  probeProjectConnection,
+  queryConnectionFromTemporal,
+  registerConnectionInTemporal,
+  resolveConnectionBoardDir,
+  setActiveProjectConnection,
+  setConnectionPausedState,
+  signalConnectionInTemporal,
+  upsertProjectConnection
+} from './project-connection.mjs';
 import { listReviewFindings } from './review-audit-store.mjs';
 import { getAuthorization } from './sec002-auth-core.mjs';
 import { createSec002AuthServer } from './sec002-auth-server.mjs';
@@ -65,6 +78,48 @@ function renderDashboardHtml(rpId) {
 </header>
 
 <div id="banner" class="card" style="margin-bottom:14px;padding:10px 14px;font-size:13px">Ready.</div>
+
+<div class="card" style="margin-bottom:16px">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">
+    <h2 style="margin:0;font-size:15px">0. GitHub Project Connection &amp; Temporal Sync Configuration</h2>
+    <div id="connTemporalBadge" style="font-size:12px;color:#94a3b8">Checking Temporal connection workflow...</div>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;align-items:end">
+    <div>
+      <label>Saved Connections</label>
+      <select id="connSelect"></select>
+    </div>
+    <div>
+      <label>GitHub Project URL (Org or User Project V2)</label>
+      <input id="connUrl" placeholder="https://github.com/orgs/Morville-Studios/projects/1">
+    </div>
+    <div>
+      <label>Target Repository (<code>owner/repo</code>)</label>
+      <input id="connRepo" placeholder="Morville-Studios/project-manager-agent">
+    </div>
+    <div>
+      <label>Local Git Workspace Path</label>
+      <input id="connLocalDir" placeholder="/path/to/local/repo">
+    </div>
+    <div class="row2">
+      <div>
+        <label>Sync Interval (s)</label>
+        <input id="connPollSec" type="number" min="5" max="3600" value="15">
+      </div>
+      <div>
+        <label>Auto-Dispatch Ready</label>
+        <select id="connAutoDispatch"><option value="true" selected>Enabled</option><option value="false">Sync Only</option></select>
+      </div>
+    </div>
+  </div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:6px">
+    <button id="connectProjectBtn" class="success">Connect &amp; Register in Temporal</button>
+    <button id="probeConnBtn" class="secondary">Test GitHub Connection</button>
+    <button id="signalSyncBtn">Signal Temporal Sync Now</button>
+    <button id="pauseConnBtn" class="amber">Pause / Resume Sync</button>
+    <span id="connDiag" style="font-size:12px;color:#94a3b8;margin-left:4px"></span>
+  </div>
+</div>
 
 <div class="grid">
   <div class="card">
@@ -128,7 +183,7 @@ function renderDashboardHtml(rpId) {
 </div>
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-  <h2 style="font-size:15px;margin:0">Morville Project #1 SDLC Board (8 Columns)</h2>
+  <h2 id="boardHeading" style="font-size:15px;margin:0">Morville Project #1 SDLC Board (8 Columns)</h2>
   <small id="prCardsNote" style="color:#94a3b8"></small>
 </div>
 <div id="kanban" class="kanban"></div>
@@ -161,8 +216,11 @@ async function api(path, body) {
   return data;
 }
 
+let connInputsHydrated = false;
+let currentActiveConn = null;
+
 async function refreshAll(forceSync = false) {
-  const [board, runs, reqs, creds, tel, disp, revs, cont] = await Promise.all([
+  const [board, runs, reqs, creds, tel, disp, revs, cont, conns] = await Promise.all([
     api('/api/board' + (forceSync ? '?force=1' : '')),
     api('/api/runs'),
     api('/api/requests'),
@@ -170,8 +228,38 @@ async function refreshAll(forceSync = false) {
     api('/api/telemetry'),
     api('/api/dispatches'),
     api('/api/reviews'),
-    api('/api/containment')
+    api('/api/containment'),
+    api('/api/connections')
   ]);
+
+  currentActiveConn = conns.activeConnection;
+  if (currentActiveConn) {
+    document.getElementById('boardHeading').textContent =
+      currentActiveConn.owner + ' Project #' + currentActiveConn.projectNumber + ' SDLC Board (' + currentActiveConn.repo + ')';
+    document.getElementById('connSelect').innerHTML = (conns.connections || []).map(c =>
+      '<option value="' + esc(c.connectionId) + '"' + (c.isActive ? ' selected' : '') + '>' +
+      esc(c.owner + ' #' + c.projectNumber + ' (' + c.repo + ')') + '</option>'
+    ).join('');
+    if (!connInputsHydrated) {
+      document.getElementById('connUrl').value = currentActiveConn.projectUrl;
+      document.getElementById('connRepo').value = currentActiveConn.repo;
+      document.getElementById('connLocalDir').value = currentActiveConn.localRepoDir;
+      document.getElementById('connPollSec').value = String(currentActiveConn.pollIntervalSeconds || 15);
+      document.getElementById('connAutoDispatch').value = currentActiveConn.autoDispatchReady ? 'true' : 'false';
+      connInputsHydrated = true;
+    }
+    const ts = conns.temporalState;
+    const wfStatus = ts?.workflowStatus || 'NOT_REGISTERED';
+    const syncCnt = ts?.liveState?.syncCount ?? 0;
+    const phase = ts?.liveState?.phase ?? (currentActiveConn.paused ? 'paused' : 'standby');
+    document.getElementById('connTemporalBadge').innerHTML =
+      'Temporal Workflow: <code>' + esc(currentActiveConn.temporalWorkflowId) + '</code> · ' +
+      '<strong class="' + (wfStatus === 'RUNNING' ? 'ok' : 'warn') + '">' + esc(wfStatus) + '</strong>' +
+      ' · phase: <code>' + esc(phase) + '</code> · syncs: <strong>' + esc(syncCnt) + '</strong>';
+    document.getElementById('connDiag').textContent =
+      (currentActiveConn.lastSyncNote || 'Ready to sync.') +
+      (currentActiveConn.paused ? ' [PAUSED]' : '');
+  }
 
   document.getElementById('boardMeta').textContent = board.mode + ' (' + (board.authSource || 'local') + ') — ' + board.githubSyncNote;
   const prCount = Object.keys(board.prItems || {}).length;
@@ -289,6 +377,62 @@ window.triggerIssue = async issueNumber => {
     msg('Started SDLC coordinator run for #' + issueNumber);
     await refreshAll();
   } catch (e) { msg(e.message, 'err'); }
+};
+
+document.getElementById('connSelect').onchange = async e => {
+  try {
+    const out = await api('/api/connections/activate', { connectionId: e.target.value });
+    connInputsHydrated = false;
+    msg('Switched active GitHub Project connection to ' + out.connection.projectUrl);
+    await refreshAll(true);
+  } catch (err) { msg('Switch error: ' + err.message, 'err'); }
+};
+
+document.getElementById('probeConnBtn').onclick = async () => {
+  try {
+    const res = await api('/api/connections/probe', {
+      projectUrl: document.getElementById('connUrl').value.trim(),
+      repo: document.getElementById('connRepo').value.trim(),
+      localRepoDir: document.getElementById('connLocalDir').value.trim()
+    });
+    const detail = 'Mode: ' + res.mode + ' | Repo issues: ' + (res.repoIssuesLive ? ('OK (' + res.openIssuesCount + ' open)') : 'offline') +
+      ' | ProjectV2 GraphQL: ' + (res.projectV2Live ? ('LIVE (' + res.projectTitle + ')') : res.reason) +
+      (res.scopeGuidance ? ' — ' + res.scopeGuidance : '');
+    document.getElementById('connDiag').textContent = detail;
+    msg('Connection test completed: ' + res.mode, res.projectV2Live || res.repoIssuesLive ? 'ok' : 'warn');
+  } catch (err) { msg('Connection test failed: ' + err.message, 'err'); }
+};
+
+document.getElementById('connectProjectBtn').onclick = async () => {
+  try {
+    const res = await api('/api/connections/connect', {
+      projectUrl: document.getElementById('connUrl').value.trim(),
+      repo: document.getElementById('connRepo').value.trim(),
+      localRepoDir: document.getElementById('connLocalDir').value.trim(),
+      pollIntervalSeconds: Number(document.getElementById('connPollSec').value || '15'),
+      autoDispatchReady: document.getElementById('connAutoDispatch').value === 'true'
+    });
+    connInputsHydrated = false;
+    msg('Connected ' + res.connection.projectUrl + ' & registered Temporal workflow ' + res.connection.temporalWorkflowId + ' (' + (res.temporalWorkflow?.status || 'LOCAL') + ')');
+    await refreshAll();
+  } catch (err) { msg('Connect error: ' + err.message, 'err'); }
+};
+
+document.getElementById('signalSyncBtn').onclick = async () => {
+  try {
+    const res = await api('/api/connections/sync', {});
+    msg('Triggered immediate Temporal GitHub Project sync (' + (res.mode || 'signaled') + ').');
+    await refreshAll(true);
+  } catch (err) { msg('Sync signal error: ' + err.message, 'err'); }
+};
+
+document.getElementById('pauseConnBtn').onclick = async () => {
+  try {
+    const nextPaused = !(currentActiveConn?.paused);
+    const res = await api('/api/connections/pause', { paused: nextPaused });
+    msg((res.paused ? 'Paused' : 'Resumed') + ' Temporal sync workflow ' + res.workflowId, res.paused ? 'warn' : 'ok');
+    await refreshAll();
+  } catch (err) { msg('Pause/Resume error: ' + err.message, 'err'); }
 };
 
 document.getElementById('createTicketBtn').onclick = async () => {
@@ -474,6 +618,7 @@ export function createPmDashboardServer(opts) {
   const dispatchDbPath = opts.dispatchDbPath ?? join(stateDir, 'temporal-dispatch.sqlite');
   const reviewDbPath = opts.reviewDbPath ?? join(stateDir, 'review-audit.sqlite');
   const containmentDbPath = opts.containmentDbPath ?? join(stateDir, 'containment.sqlite');
+  const connectionsDbPath = opts.connectionsDbPath ?? join(stateDir, 'project-connections.sqlite');
   const ollamaUrl = opts.ollamaUrl ?? 'http://127.0.0.1:11434';
   const temporalHttpUrl = opts.temporalHttpUrl ?? 'http://127.0.0.1:7243';
   const temporalAddress = opts.temporalAddress ?? '127.0.0.1:7233';
@@ -484,17 +629,30 @@ export function createPmDashboardServer(opts) {
   let pollTimer = null;
   let autoPollActive = false;
 
+  ensureDefaultProjectConnection(connectionsDbPath, repoDir);
+  const currentConn = () => getActiveProjectConnection(connectionsDbPath, repoDir);
+  const currentBoardDir = () => resolveConnectionBoardDir(stateDir, currentConn());
+
   const triggerBackgroundTemporalPoll = () => {
-    if (!workerHandle) return;
-    pollAndDispatchReadyQueue({
-      stateDir,
-      repoDir,
-      dbPath: dispatchDbPath,
-      temporalAddress,
-      plannerApp: opts.plannerApp,
-      allowTemporaryGhCli,
-      skipGitHub: true
-    }).catch(() => {});
+    const conn = currentConn();
+    if (workerHandle) {
+      signalConnectionInTemporal(conn.temporalWorkflowId, 'triggerImmediateSync', undefined, { temporalAddress }).catch(() => {
+        pollAndDispatchReadyQueue({
+          stateDir: resolveConnectionBoardDir(stateDir, conn),
+          repoDir: conn.localRepoDir,
+          dbPath: dispatchDbPath,
+          temporalAddress,
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
+          skipGitHub: true,
+          owner: conn.owner,
+          ownerType: conn.ownerType,
+          projectNumber: conn.projectNumber,
+          repo: conn.repo,
+          connectionId: conn.connectionId
+        }).catch(() => {});
+      });
+    }
   };
 
   const server = createSec002AuthServer({
@@ -509,18 +667,146 @@ export function createPmDashboardServer(opts) {
         return true;
       }
 
-      if (req.method === 'GET' && url.pathname === '/api/board') {
-        const force = url.searchParams.get('force') === '1';
-        const board = await loadOrSyncBoardAsync(stateDir, {
-          repoDir,
+      if (req.method === 'GET' && url.pathname === '/api/connections') {
+        const active = currentConn();
+        const connections = listProjectConnections(connectionsDbPath);
+        const temporalState = workerHandle
+          ? await queryConnectionFromTemporal(active.temporalWorkflowId, { temporalAddress })
+          : { reachable: false, workflowId: active.temporalWorkflowId, workflowStatus: 'WORKER_STANDBY', liveState: null };
+        sendJson(res, 200, { activeConnection: active, connections, temporalState });
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/connections/probe') {
+        const body = await readJsonBody(req);
+        try {
+          const probe = await probeProjectConnection(body, {
+            defaultRepoDir: repoDir,
+            plannerApp: opts.plannerApp,
+            allowTemporaryGhCli,
+            skipGitHub: opts.skipGitHub,
+            issueFetcher: opts.issueFetcher
+          });
+          sendJson(res, 200, probe);
+        } catch (err) {
+          sendJson(res, 400, { error: err?.message ?? 'Invalid GitHub Project connection parameters.' });
+        }
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/connections/connect') {
+        const body = await readJsonBody(req);
+        try {
+          const saved = upsertProjectConnection(connectionsDbPath, { ...body, setActive: true }, repoDir);
+          const probe = await probeProjectConnection(saved, {
+            defaultRepoDir: repoDir,
+            plannerApp: opts.plannerApp,
+            allowTemporaryGhCli,
+            skipGitHub: opts.skipGitHub,
+            issueFetcher: opts.issueFetcher
+          });
+          const cBoardDir = resolveConnectionBoardDir(stateDir, saved);
+          const board = await loadOrSyncBoardAsync(cBoardDir, {
+            repoDir: saved.localRepoDir,
+            plannerApp: opts.plannerApp,
+            allowTemporaryGhCli,
+            skipGitHub: opts.skipGitHub,
+            issueFetcher: opts.issueFetcher,
+            owner: saved.owner,
+            ownerType: saved.ownerType,
+            projectNumber: saved.projectNumber,
+            repo: saved.repo,
+            force: true
+          });
+          let temporalWorkflow = { registered: false, status: 'WORKER_STANDBY', workflowId: saved.temporalWorkflowId };
+          if (workerHandle || body.registerTemporal === true) {
+            temporalWorkflow = await registerConnectionInTemporal(saved, {
+              temporalAddress,
+              rootStateDir: stateDir
+            });
+          }
+          sendJson(res, 200, {
+            connection: saved,
+            probe,
+            temporalWorkflow,
+            boardSummary: { mode: board.mode, syncNote: board.githubSyncNote, itemCount: Object.keys(board.items ?? {}).length }
+          });
+        } catch (err) {
+          sendJson(res, 400, { error: err?.message ?? 'Failed to establish GitHub Project connection.' });
+        }
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/connections/activate') {
+        const body = await readJsonBody(req);
+        try {
+          const activated = setActiveProjectConnection(connectionsDbPath, String(body.connectionId ?? ''));
+          if (workerHandle) {
+            await registerConnectionInTemporal(activated, { temporalAddress, rootStateDir: stateDir }).catch(() => {});
+          }
+          sendJson(res, 200, { connection: activated });
+        } catch (err) {
+          sendJson(res, 400, { error: err?.message ?? 'Failed to switch connection.' });
+        }
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/connections/sync') {
+        const active = currentConn();
+        const cBoardDir = resolveConnectionBoardDir(stateDir, active);
+        if (workerHandle) {
+          try {
+            await signalConnectionInTemporal(active.temporalWorkflowId, 'triggerImmediateSync', undefined, { temporalAddress });
+            sendJson(res, 200, { signaled: true, mode: 'temporal_workflow_signal', workflowId: active.temporalWorkflowId });
+            return true;
+          } catch { /* fall through to direct sync if workflow not yet started */ }
+        }
+        const board = await loadOrSyncBoardAsync(cBoardDir, {
+          repoDir: active.localRepoDir,
           plannerApp: opts.plannerApp,
           allowTemporaryGhCli,
           skipGitHub: opts.skipGitHub,
           issueFetcher: opts.issueFetcher,
+          owner: active.owner,
+          ownerType: active.ownerType,
+          projectNumber: active.projectNumber,
+          repo: active.repo,
+          force: true
+        });
+        sendJson(res, 200, { signaled: true, mode: board.mode, itemCount: Object.keys(board.items ?? {}).length });
+        return true;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/connections/pause') {
+        const body = await readJsonBody(req);
+        const paused = Boolean(body.paused);
+        const active = currentConn();
+        const updated = setConnectionPausedState(connectionsDbPath, active.connectionId, paused);
+        if (workerHandle) {
+          await signalConnectionInTemporal(active.temporalWorkflowId, 'pauseProjectConnection', paused, { temporalAddress }).catch(() => {});
+        }
+        sendJson(res, 200, { connectionId: active.connectionId, workflowId: active.temporalWorkflowId, paused: updated.paused });
+        return true;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/board') {
+        const force = url.searchParams.get('force') === '1';
+        const active = currentConn();
+        const cBoardDir = resolveConnectionBoardDir(stateDir, active);
+        const board = await loadOrSyncBoardAsync(cBoardDir, {
+          repoDir: active.localRepoDir,
+          plannerApp: opts.plannerApp,
+          allowTemporaryGhCli,
+          skipGitHub: opts.skipGitHub,
+          issueFetcher: opts.issueFetcher,
+          owner: active.owner,
+          ownerType: active.ownerType,
+          projectNumber: active.projectNumber,
+          repo: active.repo,
           syncTtlMs: 20_000,
           force
         });
-        sendJson(res, 200, { ...board, statuses: project1Statuses, agents: project1Agents });
+        sendJson(res, 200, { ...board, activeConnection: active, statuses: project1Statuses, agents: project1Agents });
         return true;
       }
 
@@ -531,10 +817,16 @@ export function createPmDashboardServer(opts) {
           sendJson(res, 400, { error: 'Ticket title (3..200 chars) is required.' });
           return true;
         }
-        const board = await loadOrSyncBoardAsync(stateDir, {
-          repoDir,
+        const active = currentConn();
+        const cBoardDir = resolveConnectionBoardDir(stateDir, active);
+        const board = await loadOrSyncBoardAsync(cBoardDir, {
+          repoDir: active.localRepoDir,
           plannerApp: opts.plannerApp,
           allowTemporaryGhCli,
+          owner: active.owner,
+          ownerType: active.ownerType,
+          projectNumber: active.projectNumber,
+          repo: active.repo,
           skipGitHub: true
         });
         const existingNums = Object.keys(board.items ?? {}).map(Number).filter(n => Number.isSafeInteger(n));
@@ -550,7 +842,7 @@ export function createPmDashboardServer(opts) {
         const dependsOn = Array.isArray(body.dependsOn) ? body.dependsOn.map(Number) : [];
         const objective = String(body.objective ?? title).trim();
 
-        const ticketsDir = join(stateDir, 'tickets');
+        const ticketsDir = join(cBoardDir, 'tickets');
         mkdirSync(ticketsDir, { recursive: true, mode: 0o700 });
         chmodSync(ticketsDir, 0o700);
         writeFileSync(join(ticketsDir, `issue-${issueNumber}.json`), JSON.stringify({
@@ -559,7 +851,7 @@ export function createPmDashboardServer(opts) {
         }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
 
         try {
-          const created = await moveBoardItemAsync(stateDir, issueNumber, {
+          const created = await moveBoardItemAsync(cBoardDir, issueNumber, {
             title,
             objective,
             status,
@@ -568,7 +860,7 @@ export function createPmDashboardServer(opts) {
             dependsOn,
             assignedAgent: body.assignedAgent ?? (status === 'Ready' ? 'architect' : 'planner'),
             localCreated: true
-          }, { repoDir, skipGitHub: true });
+          }, { repoDir: active.localRepoDir, owner: active.owner, ownerType: active.ownerType, repo: active.repo, skipGitHub: true });
           if (status === 'Ready') triggerBackgroundTemporalPoll();
           sendJson(res, 201, created);
         } catch (err) {
@@ -579,6 +871,8 @@ export function createPmDashboardServer(opts) {
 
       if (req.method === 'POST' && url.pathname === '/api/board/move') {
         const body = await readJsonBody(req);
+        const active = currentConn();
+        const cBoardDir = resolveConnectionBoardDir(stateDir, active);
         const patch = {};
         if (body.status !== undefined) patch.status = body.status;
         if (body.assignedAgent !== undefined) patch.assignedAgent = body.assignedAgent;
@@ -587,8 +881,11 @@ export function createPmDashboardServer(opts) {
         if (body.dependsOn !== undefined) patch.dependsOn = body.dependsOn;
         if (body.status === 'Ready') patch.dispatchEpoch = Date.now();
         try {
-          const moved = await moveBoardItemAsync(stateDir, Number(body.issueNumber), patch, {
-            repoDir,
+          const moved = await moveBoardItemAsync(cBoardDir, Number(body.issueNumber), patch, {
+            repoDir: active.localRepoDir,
+            owner: active.owner,
+            ownerType: active.ownerType,
+            repo: active.repo,
             plannerApp: opts.plannerApp,
             allowTemporaryGhCli,
             skipGitHub: opts.skipGitHub
@@ -776,7 +1073,7 @@ export function createPmDashboardServer(opts) {
       }
 
       if (req.method === 'GET' && url.pathname === '/api/runs') {
-        sendJson(res, 200, { runs: collectHydratedRuns(stateDir, dispatchDbPath, runs) });
+        sendJson(res, 200, { runs: collectHydratedRuns(currentBoardDir(), dispatchDbPath, runs) });
         return true;
       }
 
@@ -791,6 +1088,8 @@ export function createPmDashboardServer(opts) {
           sendJson(res, 400, { error: `Issue #${issueNumber} is an umbrella/subordinate milestone and is protected from independent coding dispatch.` });
           return true;
         }
+        const active = currentConn();
+        const cBoardDir = resolveConnectionBoardDir(stateDir, active);
         const entry = {
           runId: `run-${issueNumber}-${Date.now().toString(36)}`,
           issueNumber,
@@ -808,8 +1107,9 @@ export function createPmDashboardServer(opts) {
 
         const runner = opts.coordinatorFn ?? runCoordinatedMilestone;
         Promise.resolve().then(() => runner({
-          repoDir,
-          stateDir,
+          repoDir: active.localRepoDir,
+          repoSlug: active.repo,
+          stateDir: cBoardDir,
           authDbPath: dbPath,
           reviewDbPath,
           containmentDbPath,
@@ -891,15 +1191,18 @@ export function createPmDashboardServer(opts) {
 
       if (req.method === 'POST' && url.pathname === '/api/runs/deliver') {
         const body = await readJsonBody(req);
+        const active = currentConn();
+        const cBoardDir = resolveConnectionBoardDir(stateDir, active);
         const match = [...runs].reverse().find(r => r.result?.sec002Grant?.authId === body.authId);
         let action = match?.result?.sec002Grant?.action ?? null;
         let patchPath = match?.result?.patchPath ?? null;
         let issueNumber = match?.issueNumber ?? null;
 
-        if ((!action || !patchPath) && existsSync(stateDir)) {
-          for (const f of readdirSync(stateDir)) {
+        for (const candidateDir of [cBoardDir, stateDir]) {
+          if ((action && patchPath) || !existsSync(candidateDir)) break;
+          for (const f of readdirSync(candidateDir)) {
             if (!/^evidence-issue-\d+\.json$/.test(f)) continue;
-            const ev = JSON.parse(readFileSync(join(stateDir, f), 'utf8'));
+            const ev = JSON.parse(readFileSync(join(candidateDir, f), 'utf8'));
             if (ev?.sec002Grant?.authId === body.authId) {
               patchPath = patchPath ?? ev.patchPath;
               issueNumber = issueNumber ?? ev.evidence?.issueNumber;
@@ -920,15 +1223,16 @@ export function createPmDashboardServer(opts) {
           return true;
         }
 
-        const ws = createIsolatedWorkspace(repoDir);
+        const ws = createIsolatedWorkspace(active.localRepoDir);
         try {
           const delivered = deliverApprovedPatch({
             authDbPath: dbPath,
             authId: body.authId,
             action,
+            expectedRepo: action.repo ?? active.repo,
             patchPath,
             targetRepoDir: ws.workspaceDir,
-            stateDir,
+            stateDir: cBoardDir,
             branchName: `ai-box/issue-${issueNumber}`,
             pushBranch: Boolean(body.pushBranch),
             createPr: Boolean(body.createPr),
@@ -958,6 +1262,9 @@ export function createPmDashboardServer(opts) {
           repoDir,
           stateDir,
           authDbPath: dbPath,
+          connectionsDbPath,
+          dispatchDbPath,
+          temporalAddress,
           ollamaUrl,
           temporalHttpUrl,
           model: opts.model,
@@ -965,22 +1272,34 @@ export function createPmDashboardServer(opts) {
           plannerApp: opts.plannerApp,
           allowTemporaryGhCli,
           skipGitHub: opts.skipGitHub,
+          issueFetcher: opts.issueFetcher,
           testRunner: opts.testRunner
         }
       });
-    }
-    if (opts.autoPollMs && opts.autoPollMs > 0) {
+      autoPollActive = true;
+      const active = currentConn();
+      await registerConnectionInTemporal(active, {
+        temporalAddress,
+        rootStateDir: stateDir
+      }).catch(() => {});
+    } else if (opts.autoPollMs && opts.autoPollMs > 0) {
       autoPollActive = true;
       pollTimer = setInterval(() => {
+        const active = currentConn();
         pollAndDispatchReadyQueue({
-          stateDir,
-          repoDir,
+          stateDir: resolveConnectionBoardDir(stateDir, active),
+          repoDir: active.localRepoDir,
           dbPath: dispatchDbPath,
           temporalAddress,
           plannerApp: opts.plannerApp,
           allowTemporaryGhCli,
           skipGitHub: opts.skipGitHub ?? true,
-          issueFetcher: opts.issueFetcher
+          issueFetcher: opts.issueFetcher,
+          owner: active.owner,
+          ownerType: active.ownerType,
+          projectNumber: active.projectNumber,
+          repo: active.repo,
+          connectionId: active.connectionId
         }).catch(() => {});
       }, opts.autoPollMs);
     }

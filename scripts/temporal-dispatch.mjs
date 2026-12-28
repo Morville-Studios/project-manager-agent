@@ -166,7 +166,7 @@ export async function dispatchIssueViaTemporal({
         taskQueue,
         workflowId: claim.workflowId,
         workflowIdReusePolicy: WorkflowIdReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY,
-        args: [{ issueNumber, stateDir, repoDir, allowUmbrellaManual, ...workflowInput }]
+        args: [{ issueNumber, stateDir, repoDir, allowUmbrellaManual, dedupKey: claim.dedupKey, dispatchDbPath: dbPath, ...workflowInput }]
       });
     } catch (err) {
       if (err instanceof WorkflowExecutionAlreadyStartedError || err?.name === 'WorkflowExecutionAlreadyStartedError') {
@@ -227,7 +227,13 @@ export async function pollAndDispatchReadyQueue({
   plannerApp,
   allowTemporaryGhCli = false,
   skipGitHub = false,
-  issueFetcher
+  issueFetcher,
+  owner,
+  org,
+  ownerType,
+  projectNumber,
+  repo,
+  connectionId
 } = {}) {
   const board = await loadOrSyncBoardAsync(stateDir, {
     repoDir,
@@ -235,16 +241,23 @@ export async function pollAndDispatchReadyQueue({
     allowTemporaryGhCli,
     skipGitHub,
     issueFetcher,
+    owner,
+    org,
+    ownerType,
+    projectNumber,
+    repo,
     force: true
   });
 
+  const totalItems = Object.keys(board.items ?? {}).length;
   const ready = board.reconciled.dispatchableReadyQueue;
   const skippedUmbrella = board.reconciled.excludedUmbrellaIssues;
   const dispatched = [];
   const skippedDuplicates = [];
 
   for (const item of ready) {
-    const rev = `epoch-${item.dispatchEpoch ?? 1}`;
+    const prefix = connectionId ? `${connectionId}-` : '';
+    const rev = `${prefix}epoch-${item.dispatchEpoch ?? 1}`;
     const res = await dispatchIssueViaTemporal({
       temporalAddress,
       namespace,
@@ -254,7 +267,12 @@ export async function pollAndDispatchReadyQueue({
       repoDir,
       issueNumber: item.issueNumber,
       revisionKey: rev,
-      waitForResult
+      waitForResult,
+      workflowInput: {
+        repoSlug: repo,
+        owner: owner ?? org,
+        ownerType
+      }
     });
     if (res.claimed) dispatched.push(res);
     else skippedDuplicates.push(res);
@@ -263,6 +281,8 @@ export async function pollAndDispatchReadyQueue({
   return {
     boardMode: board.mode,
     authSource: board.authSource,
+    githubSyncNote: board.githubSyncNote,
+    totalItems,
     readyCount: ready.length,
     skippedUmbrella,
     dispatched,
